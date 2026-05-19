@@ -8719,7 +8719,161 @@ class HoldingsIndexBuilder {
     return typeof resolvedSymbol === "string" && resolvedSymbol.trim() ? resolvedSymbol.trim() : null;
   }
 }
+;// ./src/shared/utils/domain/priceDerivation.ts
+// ── Price & display-value derivation ────────────────────────────────────────
+// Canonical, asset-type-aware computation of the values shown in the holdings
+// table and aggregated into portfolio rollups.
+//
+// Why this module exists:
+//   - Raw row state is written by multiple sources (REST holdings snapshot,
+//     REST quotes, streamer deltas, overnight feed). Each source has different
+//     freshness and accuracy characteristics for different asset types.
+//   - Display values (price, market value, day change, gain/loss) should be
+//     computed *here* from raw inputs — never written to the row by writers.
+//     That keeps the row layer source-of-truth-per-field and prevents the
+//     write-conflict flicker that was the original motivation for this module.
+//
+// Source ownership the rest of the codebase enforces:
+//   - REST snapshot owns: `price.price`, `closePrice`, `costBasis`, `qty`
+//   - Streamer overlay owns: `lastPrice`, `bid`, `ask`, sizes, Greeks, `mark`,
+//     `volume`, `openInterest`, `impliedVolatility`, intraday OHLC
+//   - Display fields (`marketValue`, `dayChange`, `dayChngPerc`, `gainLoss*`,
+//     `priceChng`, `priceChngPrc`) are derived here and not written by any
+//     ingestion writer. The snapshot may still seed them on initial load;
+//     callers should treat the seeded values as fallback only.
+
+
+
+function firstFinite(...candidates) {
+  for (const c of candidates) {
+    if (guards_isFiniteNumber(c)) return c;
+  }
+  return null;
+}
+function getQty(row) {
+  const q = row?.qty;
+  return firstFinite(q?.qty, q?.val, q?.qtyBeforeSplt);
+}
+function getClose(row) {
+  return firstFinite(row?.closePrice?.val);
+}
+function getCostBasis(row) {
+  const cb = row?.costBasis;
+  return firstFinite(cb?.cstBasis, cb?.val);
+}
+function getMultiplier(row) {
+  return isOption(row) ? DEFAULT_OPTION_MULTIPLIER : 1;
+}
+
+/**
+ * Asset-type aware display price.
+ *
+ * For STOCKS, streamer's lastPrice is real-time and matches the broker's
+ * snapshot at refresh moments, so it takes priority. The REST snapshot
+ * (`price.price`) is the 10s-stale fallback used before the first streamer
+ * tick arrives.
+ *
+ * For OPTIONS, the REST snapshot's `price.price` is Schwab's mark/indicative
+ * price. For illiquid contracts that field is far more current than the
+ * streamer's lastPrice (which is the last actual trade, possibly hours old).
+ * So the snapshot takes priority and lastPrice is the fallback.
+ */
+function getDisplayPrice(row) {
+  if (!row) return null;
+  const lastPrice = firstFinite(row.lastPrice?.val);
+  const snapshotPrice = firstFinite(row.price?.price);
+  const snapshotVal = firstFinite(row.price?.val);
+  if (isOption(row)) {
+    return snapshotPrice ?? lastPrice ?? snapshotVal;
+  }
+  return lastPrice ?? snapshotPrice ?? snapshotVal;
+}
+
+/**
+ * Market value in dollars: displayPrice × qty × multiplier.
+ * Falls back to the REST snapshot's pre-computed value only when the inputs
+ * needed for derivation are missing (e.g. before the first refresh).
+ */
+function getMarketValueDol(row) {
+  if (!row) return null;
+  const price = getDisplayPrice(row);
+  const qty = getQty(row);
+  if (price != null && qty != null) {
+    return price * qty * getMultiplier(row);
+  }
+  return firstFinite(row.marketValue?.val);
+}
+
+/** Price change since prior close, in dollars per share/contract. */
+function getPriceChngDol(row) {
+  if (!row) return null;
+  const price = getDisplayPrice(row);
+  const close = getClose(row);
+  if (price != null && close != null) {
+    return price - close;
+  }
+  return firstFinite(row.priceChng?.val);
+}
+
+/** Price change since prior close, as a ratio of close. */
+function getPriceChngPct(row) {
+  if (!row) return null;
+  const change = getPriceChngDol(row);
+  const close = getClose(row);
+  if (change != null && close != null && close !== 0) {
+    return change / close;
+  }
+  return firstFinite(row.priceChngPrc?.val);
+}
+
+/** Day change in dollars on the position. */
+function getDayChangeDol(row) {
+  if (!row) return null;
+  const change = getPriceChngDol(row);
+  const qty = getQty(row);
+  if (change != null && qty != null) {
+    return change * qty * getMultiplier(row);
+  }
+  return firstFinite(row.dayChange?.val);
+}
+
+/** Day change as a ratio of start-of-day market value (sign-corrected). */
+function getDayChangePct(row) {
+  if (!row) return null;
+  const dayChange = getDayChangeDol(row);
+  const close = getClose(row);
+  const qty = getQty(row);
+  if (dayChange != null && close != null && qty != null) {
+    const startOfDayMV = close * qty * getMultiplier(row);
+    if (startOfDayMV !== 0) return dayChange / Math.abs(startOfDayMV);
+  }
+  return firstFinite(row.dayChngPerc?.val);
+}
+
+/** Gain/loss in dollars: marketValue − costBasis. */
+function getGainLossDol(row) {
+  if (!row) return null;
+  const mv = getMarketValueDol(row);
+  const cb = getCostBasis(row);
+  if (mv != null && cb != null) {
+    return mv - cb;
+  }
+  const gl = row.gainLoss;
+  return firstFinite(gl?.gainLossDlr, gl?.val);
+}
+
+/** Gain/loss as a ratio of cost basis (sign-corrected). */
+function getGainLossPct(row) {
+  if (!row) return null;
+  const gl = getGainLossDol(row);
+  const cb = getCostBasis(row);
+  if (gl != null && cb != null && cb !== 0) {
+    return gl / Math.abs(cb);
+  }
+  return firstFinite(row.gainLoss?.gainLossPct);
+}
 ;// ./src/backend/computation/holdings/metrics/derivedMetrics.ts
+
 
 
 
@@ -8831,7 +8985,7 @@ function computeDerivedMetrics(row) {
   const dayLow = parseMetricValue(getNestedValue(row, "dayLow.val"));
   const close = parseMetricValue(getNestedValue(row, "closePrice.val") ?? getNestedValue(row, "close.val"));
   const qty = parseMetricValue(getNestedValue(row, "qty.qty") ?? getNestedValue(row, "qty.val") ?? getNestedValue(row, "qty.qtyBeforeSplt"));
-  const marketValue = parseMetricValue(getNestedValue(row, "marketValue.val"));
+  const marketValue = getMarketValueDol(row);
   const delta = asGreekOrNull(getNestedValue(row, "delta.val"));
   const gamma = asGreekOrNull(getNestedValue(row, "gamma.val"));
   const theta = asGreekOrNull(getNestedValue(row, "theta.val"));
@@ -8854,7 +9008,11 @@ function computeDerivedMetrics(row) {
   })();
   const dayRangeDol = dayHigh != null && dayLow != null ? dayHigh - dayLow : null;
   const dayRangePct = safeDiv(dayRangeDol, close);
-  const lastPrice = parseMetricValue(getNestedValue(row, "lastPrice.val") ?? getNestedValue(row, "price.price") ?? getNestedValue(row, "price.val"));
+
+  // Use the asset-type-aware display price (stocks favour real-time streamer
+  // lastPrice; options favour the REST snapshot mark). This is the canonical
+  // notion of "this row's current price" — see priceDerivation.ts.
+  const lastPrice = getDisplayPrice(row);
   const underlyingPriceCandidate = parseMetricValue(getNestedValue(row, "underlyingPrice") ?? getNestedValue(row, "quote.underlyingPrice"));
   const deltaShares = kind === "EQUITY" ? qty ?? 0 : qty != null && delta != null ? qty * multiplier * delta : null;
   const gammaSharesPerDol = kind === "EQUITY" ? 0 : qty != null && gamma != null ? qty * multiplier * gamma : null;
@@ -8930,44 +9088,28 @@ function computeDerivedMetrics(row) {
   };
 }
 ;// ./src/backend/computation/holdings/metrics/valueExtractors.ts
-// ── Shared value extraction helpers ─────────────────────────────────────────
-// Extract typed numeric values from raw holdings row objects.
-// These guard-and-extract functions are used by PortfolioAggregator,
-// UnderlyingAggregator, and hierarchyRowBuilders to avoid duplication.
+// ── Holdings-row value extraction (legacy facade) ───────────────────────────
+// Thin compatibility layer over the canonical price/value derivation in
+// `shared/utils/domain/priceDerivation`. All real logic lives there — these
+// wrappers exist only so existing call sites (PortfolioAggregator,
+// UnderlyingAggregator, hierarchyRowBuilders, …) can keep importing the
+// historical names without duplicating computation.
 
 
+const extractPrice = getDisplayPrice;
+const extractMarketValue = getMarketValueDol;
+const extractDayChange = getDayChangeDol;
+const extractGainLoss = getGainLossDol;
 
-/** Extract the underlying/last price from a holdings row. */
-function extractPrice(row) {
-  const candidatePrice = row?.lastPrice?.val ?? row?.price?.price ?? row?.price?.val;
-  return guards_isFiniteNumber(candidatePrice) ? candidatePrice : null;
-}
-
-/** Extract the day-change dollar value from a holdings row. */
-function extractDayChange(row) {
-  const val = row?.dayChange?.val;
-  return guards_isFiniteNumber(val) ? val : null;
-}
-
-/** Extract the gain/loss dollar value from a holdings row. */
-function extractGainLoss(row) {
-  const val = row?.gainLoss?.gainLossDlr ?? row?.gainLoss?.val;
-  return guards_isFiniteNumber(val) ? val : null;
-}
-
-/** Extract the cost basis value from a holdings row. */
+/** Cost basis is REST-snapshot-owned; read directly. */
 function extractCostBasis(row) {
-  const val = row?.costBasis?.cstBasis ?? row?.costBasis?.val;
-  return guards_isFiniteNumber(val) ? val : null;
+  const cb = row?.costBasis;
+  if (!cb) return null;
+  const val = cb.cstBasis ?? cb.val;
+  return typeof val === "number" && Number.isFinite(val) ? val : null;
 }
 
-/** Extract the market value from a holdings row. */
-function extractMarketValue(row) {
-  const val = row?.marketValue?.val;
-  return guards_isFiniteNumber(val) ? val : null;
-}
-
-/** Extract the quantity from a holdings row. */
+/** Quantity is REST-snapshot-owned; read directly. */
 function extractQty(row) {
   const qty = row?.qty?.qty ?? row?.qty?.val;
   return typeof qty === "number" ? qty : null;
@@ -10159,6 +10301,26 @@ function mergeQuotesIntoHoldingsRows(state) {
   }
   return touchedKeys;
 }
+
+// Streamer-owned cells that the REST quotes API may also populate (acting as
+// the source-of-record when the streamer hasn't connected yet, e.g. on first
+// load). Each entry maps a Schwab quote-payload field to its row cell.
+// We never write derived display fields here — those are computed at read
+// time by `shared/utils/domain/priceDerivation`.
+const QUOTE_TO_ROW_FIELDS = [["bidPrice", "bid"], ["askPrice", "ask"], ["bidSize", "bidSize"], ["askSize", "askSize"], ["lastPrice", "lastPrice"]];
+function writeRowCell(row, cellName, newVal) {
+  if (!row[cellName] || typeof row[cellName] !== "object") {
+    row[cellName] = {
+      val: newVal
+    };
+    return true;
+  }
+  if (row[cellName].val !== newVal) {
+    row[cellName].val = newVal;
+    return true;
+  }
+  return false;
+}
 function mergeQuoteIntoRow(row, indices) {
   const symbol = row?.symbol?.symbol || row?.dataSymbol;
   if (!symbol) return false;
@@ -10167,119 +10329,24 @@ function mergeQuoteIntoRow(row, indices) {
   const q = quoteItem.quote;
   if (!q) return false;
   const rq = quoteItem.regularQuote;
-  const isAfterHours = quoteItem.marketType === "Closed";
   let changed = false;
-  const bidPrice = toFiniteNumberOrNullNoSentinel(q.bidPrice);
-  if (bidPrice !== null) {
-    if (!row.bid || typeof row.bid !== "object") {
-      row.bid = {};
-      changed = true;
-    }
-    if (row.bid.val !== bidPrice) {
-      row.bid.val = bidPrice;
-      changed = true;
-    }
-  }
-  const askPrice = toFiniteNumberOrNullNoSentinel(q.askPrice);
-  if (askPrice !== null) {
-    if (!row.ask || typeof row.ask !== "object") {
-      row.ask = {};
-      changed = true;
-    }
-    if (row.ask.val !== askPrice) {
-      row.ask.val = askPrice;
-      changed = true;
-    }
-  }
-  const bidSize = toFiniteNumberOrNullNoSentinel(q.bidSize);
-  if (bidSize !== null) {
-    if (!row.bidSize || typeof row.bidSize !== "object") {
-      row.bidSize = {};
-      changed = true;
-    }
-    if (row.bidSize.val !== bidSize) {
-      row.bidSize.val = bidSize;
-      changed = true;
-    }
-  }
-  const askSize = toFiniteNumberOrNullNoSentinel(q.askSize);
-  if (askSize !== null) {
-    if (!row.askSize || typeof row.askSize !== "object") {
-      row.askSize = {};
-      changed = true;
-    }
-    if (row.askSize.val !== askSize) {
-      row.askSize.val = askSize;
-      changed = true;
-    }
-  }
-  const lastPrice = toFiniteNumberOrNullNoSentinel(q.lastPrice);
-  if (lastPrice !== null) {
-    if (!row.lastPrice || typeof row.lastPrice !== "object") {
-      row.lastPrice = {};
-      changed = true;
-    }
-    if (row.lastPrice.val !== lastPrice) {
-      row.lastPrice.val = lastPrice;
-      changed = true;
-    }
-    if (!row.price || typeof row.price !== "object") {
-      row.price = {};
-      changed = true;
-    }
-    // Source precedence: holdings snapshot > streamer (unconditional write) > REST quotes.
-    // Only seed price from quotes if no other source has set it yet.
-    // Streamer's applyUpdateToRow writes price unconditionally on every tick.
-    if (row.price.price == null) {
-      row.price.price = lastPrice;
-      changed = true;
-    }
-    if (row.price.val == null) {
-      row.price.val = lastPrice;
-      changed = true;
-    }
+  for (const [quoteField, rowCell] of QUOTE_TO_ROW_FIELDS) {
+    const value = toFiniteNumberOrNullNoSentinel(q[quoteField]);
+    if (value === null) continue;
+    if (writeRowCell(row, rowCell, value)) changed = true;
   }
   if (rq) {
     const lastSize = toFiniteNumberOrNullNoSentinel(rq.lastSize);
-    if (lastSize !== null) {
-      if (!row.lastSize || typeof row.lastSize !== "object") {
-        row.lastSize = {};
-        changed = true;
-      }
-      if (row.lastSize.val !== lastSize) {
-        row.lastSize.val = lastSize;
-        changed = true;
-      }
+    if (lastSize !== null && writeRowCell(row, "lastSize", lastSize)) {
+      changed = true;
     }
   }
 
-  // After-hours price/priceChng/priceChngPrc override removed:
-  // The holdings dual-fetch merge (mergeExtendedHoldingsResponses) is the
-  // authoritative source for these three columns during extended-hours sessions.
-  // Quotes API regularQuote is NOT used here to avoid conflicting data sources.
+  // priceChng / priceChngPrc are derived (see priceDerivation.ts) — not
+  // written here. After-hours price overrides are also handled by the
+  // holdings dual-fetch merge (mergeExtendedHoldingsResponses), not by
+  // quote payloads, to avoid conflicting data sources.
 
-  const netChange = toFiniteNumberOrNullNoSentinel(q.netChange);
-  if (!isAfterHours && netChange !== null) {
-    if (!row.priceChng || typeof row.priceChng !== "object") {
-      row.priceChng = {};
-      changed = true;
-    }
-    if (row.priceChng.val == null) {
-      row.priceChng.val = netChange;
-      changed = true;
-    }
-  }
-  const netChangePct = toFiniteNumberOrNullNoSentinel(q.netChangePercent);
-  if (!isAfterHours && netChangePct !== null) {
-    if (!row.priceChngPrc || typeof row.priceChngPrc !== "object") {
-      row.priceChngPrc = {};
-      changed = true;
-    }
-    if (row.priceChngPrc.val == null) {
-      row.priceChngPrc.val = netChangePct;
-      changed = true;
-    }
-  }
   return changed;
 }
 function applyOvernightUpdates(currentState, updates) {
@@ -10344,9 +10411,13 @@ function createEmptyRawState() {
 
 const streamerFlow = logService.namespace("flow:strm");
 
-// Field names that applyUpdateToRow writes to. Ensure objects exist once per row
-// to avoid repeated typeof checks on every streamer tick.
-const STREAMER_ROW_FIELDS = ["lastPrice", "price", "priceChng", "priceChngPrc", "marketValue", "dayChange", "dayChngPerc", "gainLoss", "bid", "ask", "bidSize", "askSize", "lastSize", "openPrice", "dayHigh", "dayLow", "closePrice", "volume", "openInterest", "impliedVolatility", "delta", "gamma", "theta", "vega", "rho", "dividendYield", "markPrice"];
+// Streamer writes only STREAMER_OWNED fields (see FieldMergePolicy.ts).
+// Display fields (price, marketValue, dayChange, dayChngPerc, gainLoss,
+// priceChng, priceChngPrc) are NEVER written here — they are derived at
+// read time by `shared/utils/domain/priceDerivation`. That avoids the
+// write conflict where streamer's stale lastPrice would overwrite the
+// REST snapshot's mark price (the original options flicker bug).
+const STREAMER_ROW_FIELDS = ["lastPrice", "bid", "ask", "bidSize", "askSize", "lastSize", "openPrice", "dayHigh", "dayLow", "closePrice", "volume", "openInterest", "impliedVolatility", "delta", "gamma", "theta", "vega", "rho", "dividendYield"];
 const ROW_FIELDS_INIT = Symbol("fieldsInit");
 function ensureRowFieldObjects(row) {
   if (row[ROW_FIELDS_INIT]) return;
@@ -10357,114 +10428,22 @@ function ensureRowFieldObjects(row) {
   }
   row[ROW_FIELDS_INIT] = true;
 }
+
+// Streamer update key → row cell name. Writes go to `row.<cell>.val`.
+// Each entry is owned by the streamer per FieldMergePolicy.STREAMER_OWNED_FIELDS.
+const FIELD_WRITE_MAP = [["lastPrice", "lastPrice"], ["bidPrice", "bid"], ["askPrice", "ask"], ["bidSize", "bidSize"], ["askSize", "askSize"], ["lastSize", "lastSize"], ["openPrice", "openPrice"], ["highPrice", "dayHigh"], ["lowPrice", "dayLow"], ["closePrice", "closePrice"], ["totalVolume", "volume"], ["openInterest", "openInterest"], ["volatility", "impliedVolatility"], ["delta", "delta"], ["gamma", "gamma"], ["theta", "theta"], ["vega", "vega"], ["rho", "rho"], ["dividendYield", "dividendYield"]];
 function applyUpdateToRow(row, update, mode) {
   ensureRowFieldObjects(row);
   if (mode === "day_change_only") {
-    applyDayChangeOnlyUpdateToRow(row, update);
+    // Minimal-CPU path used during high-rate ticks: propagate only lastPrice
+    // so the day-change derivation re-evaluates against the new price.
+    const lastPrice = toFiniteNumberOrNullNoSentinel(update.lastPrice);
+    if (lastPrice !== null) row.lastPrice.val = lastPrice;
     return;
   }
-  const lastPrice = toFiniteNumberOrNullNoSentinel(update.lastPrice);
-  if (lastPrice !== null) {
-    row.lastPrice.val = lastPrice;
-    row.price.price = lastPrice;
-    row.price.val = lastPrice;
-    const close = toFiniteNumberOrNullNoSentinel(row.closePrice.val);
-    const streamerNetChange = toFiniteNumberOrNullNoSentinel(update.netChange);
-    const priceChng = streamerNetChange ?? (close != null ? lastPrice - close : null);
-    if (priceChng !== null) {
-      row.priceChng.val = priceChng;
-    }
-    const streamerPctChange = toFiniteNumberOrNullNoSentinel(update.netPercentChange);
-    const priceChngPrc = streamerPctChange ?? (close != null && close !== 0 ? (lastPrice - close) / close : null);
-    if (priceChngPrc !== null) {
-      row.priceChngPrc.val = priceChngPrc;
-    }
-    const qty = toFiniteNumberOrNullNoSentinel(row.qty?.qty ?? row.qty?.val);
-    const multiplier = isOption(row) ? 100 : 1;
-    if (qty !== null) {
-      const newMarketValue = lastPrice * qty * multiplier;
-      row.marketValue.val = newMarketValue;
-      const streamerNetChangeAbs = toFiniteNumberOrNullNoSentinel(update.netChange);
-      const effectiveNetChange = streamerNetChangeAbs ?? (close != null ? lastPrice - close : null);
-      if (effectiveNetChange !== null) {
-        const newDayChange = effectiveNetChange * qty * multiplier;
-        row.dayChange.val = newDayChange;
-        const startOfDayMV = newMarketValue - newDayChange;
-        if (startOfDayMV !== 0) {
-          row.dayChngPerc.val = newDayChange / Math.abs(startOfDayMV);
-        }
-      }
-      const costBasis = toFiniteNumberOrNullNoSentinel(row.costBasis?.val);
-      if (costBasis !== null) {
-        const gainLossDlr = newMarketValue - costBasis;
-        row.gainLoss.gainLossDlr = gainLossDlr;
-        row.gainLoss.val = gainLossDlr;
-        if (costBasis !== 0) {
-          row.gainLoss.gainLossPct = gainLossDlr / Math.abs(costBasis);
-        }
-      }
-    }
-  }
-  const bidPrice = toFiniteNumberOrNullNoSentinel(update.bidPrice);
-  if (bidPrice !== null) row.bid.val = bidPrice;
-  const askPrice = toFiniteNumberOrNullNoSentinel(update.askPrice);
-  if (askPrice !== null) row.ask.val = askPrice;
-  const bidSize = toFiniteNumberOrNullNoSentinel(update.bidSize);
-  if (bidSize !== null) row.bidSize.val = bidSize;
-  const askSize = toFiniteNumberOrNullNoSentinel(update.askSize);
-  if (askSize !== null) row.askSize.val = askSize;
-  const lastSize = toFiniteNumberOrNullNoSentinel(update.lastSize);
-  if (lastSize !== null) row.lastSize.val = lastSize;
-  const openPrice = toFiniteNumberOrNullNoSentinel(update.openPrice);
-  if (openPrice !== null) row.openPrice.val = openPrice;
-  const highPrice = toFiniteNumberOrNullNoSentinel(update.highPrice);
-  if (highPrice !== null) row.dayHigh.val = highPrice;
-  const lowPrice = toFiniteNumberOrNullNoSentinel(update.lowPrice);
-  if (lowPrice !== null) row.dayLow.val = lowPrice;
-  const closePrice = toFiniteNumberOrNullNoSentinel(update.closePrice);
-  if (closePrice !== null) row.closePrice.val = closePrice;
-  const volume = toFiniteNumberOrNullNoSentinel(update.totalVolume);
-  if (volume !== null) row.volume.val = volume;
-  const openInterest = toFiniteNumberOrNullNoSentinel(update.openInterest);
-  if (openInterest !== null) row.openInterest.val = openInterest;
-  const impliedVolatility = toFiniteNumberOrNullNoSentinel(update.volatility);
-  if (impliedVolatility !== null) row.impliedVolatility.val = impliedVolatility;
-  const delta = toFiniteNumberOrNullNoSentinel(update.delta);
-  if (delta !== null) row.delta.val = delta;
-  const gamma = toFiniteNumberOrNullNoSentinel(update.gamma);
-  if (gamma !== null) row.gamma.val = gamma;
-  const theta = toFiniteNumberOrNullNoSentinel(update.theta);
-  if (theta !== null) row.theta.val = theta;
-  const vega = toFiniteNumberOrNullNoSentinel(update.vega);
-  if (vega !== null) row.vega.val = vega;
-  const rho = toFiniteNumberOrNullNoSentinel(update.rho);
-  if (rho !== null) row.rho.val = rho;
-  const dividendYield = toFiniteNumberOrNullNoSentinel(update.dividendYield);
-  if (dividendYield !== null) row.dividendYield.val = dividendYield;
-  const markPrice = toFiniteNumberOrNullNoSentinel(update.mark);
-  if (markPrice !== null) row.markPrice.val = markPrice;
-}
-function applyDayChangeOnlyUpdateToRow(row, update) {
-  const qty = toFiniteNumberOrNullNoSentinel(row.qty?.qty ?? row.qty?.val);
-  const multiplier = isOption(row) ? 100 : 1;
-  const lastPrice = toFiniteNumberOrNullNoSentinel(update.lastPrice);
-  const streamerNetChange = toFiniteNumberOrNullNoSentinel(update.netChange);
-  const close = toFiniteNumberOrNullNoSentinel(row.closePrice?.val);
-  const effectiveNetChange = streamerNetChange ?? (lastPrice !== null && close !== null ? lastPrice - close : null);
-  if (effectiveNetChange !== null && qty !== null) {
-    const newDayChange = effectiveNetChange * qty * multiplier;
-    row.dayChange.val = newDayChange;
-    if (lastPrice !== null) {
-      const currentMV = lastPrice * qty * multiplier;
-      const startOfDayMV = currentMV - newDayChange;
-      if (startOfDayMV !== 0) {
-        row.dayChngPerc.val = newDayChange / Math.abs(startOfDayMV);
-      }
-    }
-  }
-  const percentChange = toFiniteNumberOrNullNoSentinel(update.netPercentChange);
-  if (percentChange !== null) {
-    row.dayChngPerc.val = percentChange;
+  for (const [updateKey, rowField] of FIELD_WRITE_MAP) {
+    const value = toFiniteNumberOrNullNoSentinel(update[updateKey]);
+    if (value !== null) row[rowField].val = value;
   }
 }
 function applyUpdateToIndex(quoteItem, update, mode) {
@@ -10547,11 +10526,9 @@ function applyStreamerUpdates(currentState, updates, symbolMap, mode = "full") {
       if (row) {
         sampleRows.push({
           sym: update.symbol,
-          price: row.price?.val,
+          lastPrice: row.lastPrice?.val,
           bid: row.bid?.val,
-          ask: row.ask?.val,
-          dayChange: row.dayChange?.val,
-          marketValue: row.marketValue?.val
+          ask: row.ask?.val
         });
         i++;
       }
@@ -10577,11 +10554,49 @@ function applyStreamerUpdates(currentState, updates, symbolMap, mode = "full") {
   };
 }
 ;// ./src/backend/pipeline/ingestion/FieldMergePolicy.ts
-// Fields whose authoritative source is the Quotes API (fetchQuotes).
-// Streamer updates for these fields are ignored when a fresh quote is available.
-// Each maps to a HoldingsRow cell (shared/types.ts).
-const QUOTE_OWNED_FIELDS = ["lastPrice",
-// -> HoldingsRow.lastPrice.val (quote snapshot price)
+// ── Holdings-row field ownership ────────────────────────────────────────────
+// Single source of truth for "who is allowed to write to each row field".
+//
+// The ingestion pipeline has three writers:
+//   1. REST holdings snapshot (`applyHoldings` in DataIngestion.ts) —
+//      replaces the row wholesale on each refresh (every ~10s).
+//   2. REST quotes (`mergeQuoteIntoRow` in DataIngestion.ts) — equity-only
+//      conditional fill of bid/ask/lastPrice/sizes.
+//   3. Streamer (`applyUpdateToRow` in streamerIngestion.ts) — applies the
+//      WebSocket deltas in-place on every tick.
+//
+// Field categories:
+//   - REST_SNAPSHOT_OWNED: only REST holdings writes these. Streamer must not
+//     touch them, otherwise stale streamer values clobber the broker's
+//     authoritative snapshot (this was the option-price flicker bug).
+//   - STREAMER_OWNED: streamer writes these in real time. REST holdings does
+//     not necessarily return them on refresh, so SentinelNormalizer carries
+//     forward the previous streamer values when the new snapshot is missing
+//     the field (the "overlay preservation" mechanism).
+//   - DERIVED: computed at read time by `shared/utils/domain/priceDerivation`.
+//     No ingestion writer should set these on the row. The REST snapshot may
+//     still seed them on first load; readers treat seeded values as fallback
+//     only.
+//
+// Display values (PRICE, MKT VAL, DAY CHNG, GAIN/LOSS, etc.) are computed
+// from raw inputs via priceDerivation — never read directly off the row's
+// derived fields.
+
+// Fields written exclusively by REST holdings snapshot.
+// Streamer's `applyUpdateToRow` must NOT write to these.
+const REST_SNAPSHOT_OWNED_FIELDS = (/* unused pure expression or super */ null && (["price",
+// -> HoldingsRow.price.price (Schwab mark/indicative; stable for options)
+"costBasis",
+// -> HoldingsRow.costBasis (never changes intraday)
+"qty" // -> HoldingsRow.qty (changes only on a trade fill)
+]));
+
+// Fields written by the streamer (and seeded by REST holdings on initial
+// load). The REST snapshot does not always re-emit these on refresh, so
+// SentinelNormalizer carries forward the prior values when the new snapshot
+// row is missing them.
+const STREAMER_OWNED_FIELDS = ["lastPrice",
+// -> HoldingsRow.lastPrice.val (last trade)
 "bid",
 // -> HoldingsRow.bid.val
 "ask",
@@ -10590,39 +10605,53 @@ const QUOTE_OWNED_FIELDS = ["lastPrice",
 // -> HoldingsRow.bidSize.val
 "askSize",
 // -> HoldingsRow.askSize.val
-"lastSize" // -> HoldingsRow.lastSize.val
-];
-
-// Fields whose authoritative source is the Schwab WebSocket streamer.
-// These update in real-time and take priority over initial holdings API values.
-// Each maps to a HoldingsRow cell (shared/types.ts) or StreamerUpdate property.
-const STREAMER_OWNED_FIELDS = ["openPrice",
-// -> HoldingsRow.openPrice.val
+"lastSize",
+// -> HoldingsRow.lastSize.val
+"openPrice",
+// -> HoldingsRow.openPrice.val (today's open)
 "dayHigh",
 // -> HoldingsRow.dayHigh.val
 "dayLow",
 // -> HoldingsRow.dayLow.val
 "closePrice",
-// -> HoldingsRow.closePrice.val
+// -> HoldingsRow.closePrice.val (prior close)
 "volume",
 // -> HoldingsRow.volume.val
-"delta",
-// -> HoldingsRow.delta.val (option Greek, from LEVELONE_OPTIONS)
-"gamma",
-// -> HoldingsRow.gamma.val (option Greek)
-"theta",
-// -> HoldingsRow.theta.val (option Greek)
-"vega",
-// -> HoldingsRow.vega.val (option Greek)
-"rho",
-// -> HoldingsRow.rho.val (option Greek)
 "openInterest",
 // -> HoldingsRow.openInterest.val
 "impliedVolatility",
-// -> StreamerOptionUpdate.impliedVolatility (options only)
-"dividendYield" // -> StreamerEquityUpdate.dividendYield (equities only)
+// -> HoldingsRow.impliedVolatility.val
+"dividendYield",
+// -> HoldingsRow.dividendYield.val
+"delta",
+// -> HoldingsRow.delta.val (option Greek)
+"gamma",
+// -> HoldingsRow.gamma.val
+"theta",
+// -> HoldingsRow.theta.val
+"vega",
+// -> HoldingsRow.vega.val
+"rho" // -> HoldingsRow.rho.val
 ];
-const MARKET_DATA_FIELDS = [...QUOTE_OWNED_FIELDS, ...STREAMER_OWNED_FIELDS];
+
+// Display values computed from raw inputs by priceDerivation. No ingestion
+// writer should write to these on the row. Listed here to document intent
+// and serve as a reference for code reviewers.
+const DERIVED_DISPLAY_FIELDS = (/* unused pure expression or super */ null && (["marketValue",
+// computed from displayPrice × qty × multiplier
+"dayChange",
+// computed from (displayPrice − closePrice) × qty × multiplier
+"dayChngPerc", "gainLoss",
+// computed from marketValue − costBasis
+"priceChng",
+// computed from displayPrice − closePrice
+"priceChngPrc"]));
+
+// Convenience union used by SentinelNormalizer to decide which fields are
+// eligible for carry-forward when REST snapshot row is missing a value.
+// REST-owned fields are always re-emitted by REST so don't need carry-forward;
+// derived fields are not written to the row at all.
+const MARKET_DATA_FIELDS = [...STREAMER_OWNED_FIELDS];
 ;// ./src/backend/pipeline/ingestion/SentinelNormalizer.ts
 
 
@@ -28934,6 +28963,7 @@ function formatSensitivityCells(ctx) {
 
 
 
+
 function formatHoldingsRowDisplayValues(d, isChild, derivedOverride = null, warningOverride = null, neededIndices) {
   const skip = neededIndices ? i => !neededIndices.has(i) : null;
   let displaySymbol = d.symbol?.symbol || d.dataSymbol || "";
@@ -28943,7 +28973,17 @@ function formatHoldingsRowDisplayValues(d, isChild, derivedOverride = null, warn
     displaySymbol = isOptionRow ? formatOptionSymbol(displaySymbol) : "Equity";
   }
   const name = d.description?.lbl ?? d.name ?? "";
-  const price = getVal(d, "price.price") ?? getVal(d, "price.val") ?? getVal(d, "lastPrice.val");
+
+  // All display values come from the canonical priceDerivation helpers so
+  // every renderer agrees on the asset-type-aware price source.
+  const price = getDisplayPrice(d);
+  const priceChng = getPriceChngDol(d);
+  const priceChngPct = getPriceChngPct(d);
+  const dayChangeDol = getDayChangeDol(d);
+  const dayChangePct = getDayChangePct(d);
+  const gainLossDol = getGainLossDol(d);
+  const gainLossPct = getGainLossPct(d);
+  const marketValueDol = getMarketValueDol(d);
   const bid = getVal(d, "bid.val");
   const ask = getVal(d, "ask.val");
   const bidSize = getVal(d, "bidSize.val");
@@ -28984,27 +29024,27 @@ function formatHoldingsRowDisplayValues(d, isChild, derivedOverride = null, warn
     pv,
     sv
   } = makeShareModeHelpers();
-  return [/* 0  */s?.(0) ? DASH : displaySymbol, /* 1  */s?.(1) ? DASH : formatPlainOrDash(name), /* 2  */s?.(2) ? DASH : formatCurrency(price), /* 3  */s?.(3) ? DASH : formatCurrency(bid), /* 4  */s?.(4) ? DASH : formatCurrency(ask), /* 5  */s?.(5) ? DASH : formatIntOrDash(bidSize), /* 6  */s?.(6) ? DASH : formatIntOrDash(askSize), /* 7  */s?.(7) ? DASH : formatCurrency(last), /* 8  */s?.(8) ? DASH : formatIntOrDash(lastSize), /* 9  */s?.(9) ? DASH : formatCurrency(open), /* 10 */s?.(10) ? DASH : formatCurrency(getVal(d, "costBasis.cstPerShr")), /* 11 */s?.(11) ? DASH : formatPctOrDash(getVal(d, "priceChngPrc.val"), {
+  return [/* 0  */s?.(0) ? DASH : displaySymbol, /* 1  */s?.(1) ? DASH : formatPlainOrDash(name), /* 2  */s?.(2) ? DASH : formatCurrency(price), /* 3  */s?.(3) ? DASH : formatCurrency(bid), /* 4  */s?.(4) ? DASH : formatCurrency(ask), /* 5  */s?.(5) ? DASH : formatIntOrDash(bidSize), /* 6  */s?.(6) ? DASH : formatIntOrDash(askSize), /* 7  */s?.(7) ? DASH : formatCurrency(last), /* 8  */s?.(8) ? DASH : formatIntOrDash(lastSize), /* 9  */s?.(9) ? DASH : formatCurrency(open), /* 10 */s?.(10) ? DASH : formatCurrency(getVal(d, "costBasis.cstPerShr")), /* 11 */s?.(11) ? DASH : formatPctOrDash(priceChngPct, {
     showSign: true
-  }), /* 12 */s?.(12) ? DASH : formatNumOrDash(getVal(d, "priceChng.val"), {
+  }), /* 12 */s?.(12) ? DASH : formatNumOrDash(priceChng, {
     showSign: true
   }), /* 13 */s?.(13) ? DASH : isSummaryRow && derivedAny?.dayChangePercent != null ? formatPctOrDash(derivedAny.dayChangePercent, {
     showSign: true
-  }) : formatPctOrDash(getVal(d, "dayChngPerc.val"), {
+  }) : formatPctOrDash(dayChangePct, {
     showSign: true
   }), /* 14 */s?.(14) ? DASH : pv(isSummaryRow && derivedAny?.totalDayChangeDollar != null ? formatNumOrDash(sv(derivedAny.totalDayChangeDollar), {
     showSign: true
-  }) : formatNumOrDash(sv(getVal(d, "dayChange.val")), {
+  }) : formatNumOrDash(sv(dayChangeDol), {
     showSign: true
   })), /* 15 */s?.(15) ? DASH : pv(formatQty(sv(getVal(d, "qty.qty") ?? getVal(d, "qty.val") ?? getVal(d, "qty.qtyBeforeSplt")))), /* 16 */s?.(16) ? DASH : pv(isSummaryRow && derivedAny?.totalGainLossDollar != null ? formatNumOrDash(sv(derivedAny.totalGainLossDollar), {
     showSign: true
-  }) : formatNumOrDash(sv(getVal(d, "gainLoss.gainLossDlr") ?? getVal(d, "gainLoss.val")), {
+  }) : formatNumOrDash(sv(gainLossDol), {
     showSign: true
   })), /* 17 */s?.(17) ? DASH : isSummaryRow && derivedAny?.gainLossPercent != null ? formatPctOrDash(derivedAny.gainLossPercent, {
     showSign: true
-  }) : formatPctOrDash(getVal(d, "gainLoss.gainLossPct"), {
+  }) : formatPctOrDash(gainLossPct, {
     showSign: true
-  }), /* 18 */s?.(18) ? DASH : pv(isSummaryRow && summaryMarketValue != null ? formatCurrency(sv(summaryMarketValue)) : formatCurrency(sv(getVal(d, "marketValue.val")))), /* 19 */s?.(19) ? DASH : pctOfAcctDisplay, /* 20 */s?.(20) ? DASH : marginReqDisplay, /* 21 */s?.(21) ? DASH : d.ratings?.lbl || (isChild ? "-" : ""), /* 22 */s?.(22) ? DASH : pv(isSummaryRow && summaryCostBasis != null ? formatCurrency(sv(summaryCostBasis)) : formatCurrency(sv(getVal(d, "costBasis.cstBasis")))), /* 23 */s?.(23) ? DASH : peRatio != null ? formatNumOrDash(peRatio) : DASH, /* 24 */s?.(24) ? DASH : divYield != null && divYield !== "N/A" ? formatPct(divYield, {
+  }), /* 18 */s?.(18) ? DASH : pv(isSummaryRow && summaryMarketValue != null ? formatCurrency(sv(summaryMarketValue)) : formatCurrency(sv(marketValueDol))), /* 19 */s?.(19) ? DASH : pctOfAcctDisplay, /* 20 */s?.(20) ? DASH : marginReqDisplay, /* 21 */s?.(21) ? DASH : d.ratings?.lbl || (isChild ? "-" : ""), /* 22 */s?.(22) ? DASH : pv(isSummaryRow && summaryCostBasis != null ? formatCurrency(sv(summaryCostBasis)) : formatCurrency(sv(getVal(d, "costBasis.cstBasis")))), /* 23 */s?.(23) ? DASH : peRatio != null ? formatNumOrDash(peRatio) : DASH, /* 24 */s?.(24) ? DASH : divYield != null && divYield !== "N/A" ? formatPct(divYield, {
     decimals: 2
   }) : DASH, /* 25 */s?.(25) ? DASH : (() => {
     const vv = getVal(d, "volume.val");
@@ -29285,6 +29325,7 @@ const getRowValuesWithContext = (row, isChild, parentEquitySymbol, ctx, neededIn
 
 
 
+
 const buildTickerSummaryRow = (ticker, ctx, config) => {
   const {
     displayColumnIds,
@@ -29300,7 +29341,7 @@ const buildTickerSummaryRow = (ticker, ctx, config) => {
     betaNotionalDol: underAgg?.betaNotionalDol ?? null,
     betaNotionalConcentrationPct: underAgg?.betaNotionalConcentrationPct ?? null
   };
-  const priceVal = equityRow ? getVal(equityRow, "lastPrice.val") ?? getVal(equityRow, "price.price") ?? getVal(equityRow, "price.val") : agg?.underlyingPrice ?? null;
+  const priceVal = equityRow ? getDisplayPrice(equityRow) ?? null : agg?.underlyingPrice ?? null;
   const syntheticRow = {
     __isUnderlyingSummary: true,
     __underlyingKey: underKey,
@@ -82830,11 +82871,62 @@ function createLogDevTools() {
     }
   };
 }
+const BRIDGE_EVENT = "__alexquantLog__bridge__";
+function exposeToPageWorld(tools) {
+  if (typeof document === "undefined") return;
+  if (document.querySelector("script[data-alexquant-log-bridge]")) return;
+  document.addEventListener(BRIDGE_EVENT, ev => {
+    const raw = ev.detail;
+    let payload = null;
+    try {
+      payload = typeof raw === "string" ? JSON.parse(raw) : raw;
+    } catch {
+      payload = null;
+    }
+    if (!payload || typeof payload.cmd !== "string") return;
+    const fn = tools[payload.cmd];
+    if (typeof fn !== "function") return;
+    try {
+      fn.apply(tools, Array.isArray(payload.args) ? payload.args : []);
+    } catch (err) {
+      console.error("__alexquantLog bridge error:", err);
+    }
+  });
+  const script = document.createElement("script");
+  script.setAttribute("data-alexquant-log-bridge", "true");
+  script.textContent = `(function(){
+    var send = function(cmd){
+      return function(){
+        var args = Array.prototype.slice.call(arguments);
+        document.dispatchEvent(new CustomEvent(${JSON.stringify(BRIDGE_EVENT)}, {
+          detail: JSON.stringify({ cmd: cmd, args: args }),
+        }));
+      };
+    };
+    window.__alexquantLog = {
+      debug:   send("debug"),
+      info:    send("info"),
+      quiet:   send("quiet"),
+      silent:  send("silent"),
+      ns:      send("ns"),
+      mute:    send("mute"),
+      reset:   send("reset"),
+      only:    send("only"),
+      status:  send("status"),
+      obj:     send("obj"),
+      delta:   send("delta"),
+      history: send("history"),
+      help:    send("help"),
+    };
+  })();`;
+  (document.head || document.documentElement).appendChild(script);
+  script.remove();
+}
 function installLogDevTools() {
+  const tools = createLogDevTools();
   const w = window;
-  if (!w.__alexquantLog) {
-    w.__alexquantLog = createLogDevTools();
-  }
+  if (!w.__alexquantLog) w.__alexquantLog = tools;
+  exposeToPageWorld(tools);
 }
 ;// ./src/shared/utils/data/equality.ts
 function isEqual(a, b) {
