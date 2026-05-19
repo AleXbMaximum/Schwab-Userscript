@@ -180,6 +180,35 @@ export function mergeQuotesIntoHoldingsRows(state: RawDataState): Set<string> {
   return touchedKeys;
 }
 
+// Streamer-owned cells that the REST quotes API may also populate (acting as
+// the source-of-record when the streamer hasn't connected yet, e.g. on first
+// load). Each entry maps a Schwab quote-payload field to its row cell.
+// We never write derived display fields here — those are computed at read
+// time by `shared/utils/domain/priceDerivation`.
+const QUOTE_TO_ROW_FIELDS: ReadonlyArray<[string, string]> = [
+  ["bidPrice", "bid"],
+  ["askPrice", "ask"],
+  ["bidSize", "bidSize"],
+  ["askSize", "askSize"],
+  ["lastPrice", "lastPrice"],
+];
+
+function writeRowCell(
+  row: any,
+  cellName: string,
+  newVal: number,
+): boolean {
+  if (!row[cellName] || typeof row[cellName] !== "object") {
+    row[cellName] = { val: newVal };
+    return true;
+  }
+  if (row[cellName].val !== newVal) {
+    row[cellName].val = newVal;
+    return true;
+  }
+  return false;
+}
+
 function mergeQuoteIntoRow(
   row: any,
   indices: Record<string, QuoteItem>,
@@ -193,125 +222,25 @@ function mergeQuoteIntoRow(
   const q = quoteItem.quote;
   if (!q) return false;
   const rq = quoteItem.regularQuote;
-  const isAfterHours = quoteItem.marketType === "Closed";
   let changed = false;
 
-  const bidPrice = toFiniteNumberOrNullNoSentinel(q.bidPrice);
-  if (bidPrice !== null) {
-    if (!row.bid || typeof row.bid !== "object") {
-      row.bid = {};
-      changed = true;
-    }
-    if (row.bid.val !== bidPrice) {
-      row.bid.val = bidPrice;
-      changed = true;
-    }
-  }
-  const askPrice = toFiniteNumberOrNullNoSentinel(q.askPrice);
-  if (askPrice !== null) {
-    if (!row.ask || typeof row.ask !== "object") {
-      row.ask = {};
-      changed = true;
-    }
-    if (row.ask.val !== askPrice) {
-      row.ask.val = askPrice;
-      changed = true;
-    }
-  }
-
-  const bidSize = toFiniteNumberOrNullNoSentinel(q.bidSize);
-  if (bidSize !== null) {
-    if (!row.bidSize || typeof row.bidSize !== "object") {
-      row.bidSize = {};
-      changed = true;
-    }
-    if (row.bidSize.val !== bidSize) {
-      row.bidSize.val = bidSize;
-      changed = true;
-    }
-  }
-  const askSize = toFiniteNumberOrNullNoSentinel(q.askSize);
-  if (askSize !== null) {
-    if (!row.askSize || typeof row.askSize !== "object") {
-      row.askSize = {};
-      changed = true;
-    }
-    if (row.askSize.val !== askSize) {
-      row.askSize.val = askSize;
-      changed = true;
-    }
-  }
-
-  const lastPrice = toFiniteNumberOrNullNoSentinel(q.lastPrice);
-  if (lastPrice !== null) {
-    if (!row.lastPrice || typeof row.lastPrice !== "object") {
-      row.lastPrice = {};
-      changed = true;
-    }
-    if (row.lastPrice.val !== lastPrice) {
-      row.lastPrice.val = lastPrice;
-      changed = true;
-    }
-
-    if (!row.price || typeof row.price !== "object") {
-      row.price = {};
-      changed = true;
-    }
-    // Source precedence: holdings snapshot > streamer (unconditional write) > REST quotes.
-    // Only seed price from quotes if no other source has set it yet.
-    // Streamer's applyUpdateToRow writes price unconditionally on every tick.
-    if (row.price.price == null) {
-      row.price.price = lastPrice;
-      changed = true;
-    }
-    if (row.price.val == null) {
-      row.price.val = lastPrice;
-      changed = true;
-    }
+  for (const [quoteField, rowCell] of QUOTE_TO_ROW_FIELDS) {
+    const value = toFiniteNumberOrNullNoSentinel((q as any)[quoteField]);
+    if (value === null) continue;
+    if (writeRowCell(row, rowCell, value)) changed = true;
   }
 
   if (rq) {
     const lastSize = toFiniteNumberOrNullNoSentinel(rq.lastSize);
-    if (lastSize !== null) {
-      if (!row.lastSize || typeof row.lastSize !== "object") {
-        row.lastSize = {};
-        changed = true;
-      }
-      if (row.lastSize.val !== lastSize) {
-        row.lastSize.val = lastSize;
-        changed = true;
-      }
-    }
-  }
-
-  // After-hours price/priceChng/priceChngPrc override removed:
-  // The holdings dual-fetch merge (mergeExtendedHoldingsResponses) is the
-  // authoritative source for these three columns during extended-hours sessions.
-  // Quotes API regularQuote is NOT used here to avoid conflicting data sources.
-
-  const netChange = toFiniteNumberOrNullNoSentinel(q.netChange);
-  if (!isAfterHours && netChange !== null) {
-    if (!row.priceChng || typeof row.priceChng !== "object") {
-      row.priceChng = {};
-      changed = true;
-    }
-    if (row.priceChng.val == null) {
-      row.priceChng.val = netChange;
+    if (lastSize !== null && writeRowCell(row, "lastSize", lastSize)) {
       changed = true;
     }
   }
 
-  const netChangePct = toFiniteNumberOrNullNoSentinel(q.netChangePercent);
-  if (!isAfterHours && netChangePct !== null) {
-    if (!row.priceChngPrc || typeof row.priceChngPrc !== "object") {
-      row.priceChngPrc = {};
-      changed = true;
-    }
-    if (row.priceChngPrc.val == null) {
-      row.priceChngPrc.val = netChangePct;
-      changed = true;
-    }
-  }
+  // priceChng / priceChngPrc are derived (see priceDerivation.ts) — not
+  // written here. After-hours price overrides are also handled by the
+  // holdings dual-fetch merge (mergeExtendedHoldingsResponses), not by
+  // quote payloads, to avoid conflicting data sources.
 
   return changed;
 }
