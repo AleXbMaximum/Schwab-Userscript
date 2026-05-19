@@ -175,14 +175,64 @@ function createLogDevTools(): LogDevTools {
   };
 }
 
+const BRIDGE_EVENT = "__alexquantLog__bridge__";
+
+function exposeToPageWorld(tools: LogDevTools): void {
+  if (typeof document === "undefined") return;
+  if (document.querySelector("script[data-alexquant-log-bridge]")) return;
+
+  document.addEventListener(BRIDGE_EVENT, (ev: Event) => {
+    const raw = (ev as CustomEvent).detail;
+    let payload: { cmd?: string; args?: unknown[] } | null = null;
+    try {
+      payload = typeof raw === "string" ? JSON.parse(raw) : (raw as any);
+    } catch {
+      payload = null;
+    }
+    if (!payload || typeof payload.cmd !== "string") return;
+    const fn = (tools as any)[payload.cmd];
+    if (typeof fn !== "function") return;
+    try {
+      fn.apply(tools, Array.isArray(payload.args) ? payload.args : []);
+    } catch (err) {
+      console.error("__alexquantLog bridge error:", err);
+    }
+  });
+
+  const script = document.createElement("script");
+  script.setAttribute("data-alexquant-log-bridge", "true");
+  script.textContent = `(function(){
+    var send = function(cmd){
+      return function(){
+        var args = Array.prototype.slice.call(arguments);
+        document.dispatchEvent(new CustomEvent(${JSON.stringify(BRIDGE_EVENT)}, {
+          detail: JSON.stringify({ cmd: cmd, args: args }),
+        }));
+      };
+    };
+    window.__alexquantLog = {
+      debug:   send("debug"),
+      info:    send("info"),
+      quiet:   send("quiet"),
+      silent:  send("silent"),
+      ns:      send("ns"),
+      mute:    send("mute"),
+      reset:   send("reset"),
+      only:    send("only"),
+      status:  send("status"),
+      obj:     send("obj"),
+      delta:   send("delta"),
+      history: send("history"),
+      help:    send("help"),
+    };
+  })();`;
+  (document.head || document.documentElement).appendChild(script);
+  script.remove();
+}
+
 export function installLogDevTools(): void {
   const tools = createLogDevTools();
   const w = window as any;
   if (!w.__alexquantLog) w.__alexquantLog = tools;
-  const uw = (globalThis as any)?.unsafeWindow;
-  if (uw && !uw.__alexquantLog) {
-    try {
-      uw.__alexquantLog = tools;
-    } catch {}
-  }
+  exposeToPageWorld(tools);
 }
