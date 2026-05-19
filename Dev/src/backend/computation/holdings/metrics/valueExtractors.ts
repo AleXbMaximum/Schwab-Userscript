@@ -1,42 +1,31 @@
-// ── Shared value extraction helpers ─────────────────────────────────────────
-// Extract typed numeric values from raw holdings row objects.
-// These guard-and-extract functions are used by PortfolioAggregator,
-// UnderlyingAggregator, and hierarchyRowBuilders to avoid duplication.
+// ── Holdings-row value extraction (legacy facade) ───────────────────────────
+// Thin compatibility layer over the canonical price/value derivation in
+// `shared/utils/domain/priceDerivation`. All real logic lives there — these
+// wrappers exist only so existing call sites (PortfolioAggregator,
+// UnderlyingAggregator, hierarchyRowBuilders, …) can keep importing the
+// historical names without duplicating computation.
 
-import { isFiniteNumber } from "../../../../shared/utils/math/guards";
+import {
+  getDisplayPrice,
+  getDayChangeDol,
+  getGainLossDol,
+  getMarketValueDol,
+} from "../../../../shared/utils/domain/priceDerivation";
 
-/** Extract the underlying/last price from a holdings row. */
-export function extractPrice(row: any): number | null {
-  const candidatePrice =
-    row?.lastPrice?.val ?? row?.price?.price ?? row?.price?.val;
-  return isFiniteNumber(candidatePrice) ? candidatePrice : null;
-}
+export const extractPrice = getDisplayPrice;
+export const extractMarketValue = getMarketValueDol;
+export const extractDayChange = getDayChangeDol;
+export const extractGainLoss = getGainLossDol;
 
-/** Extract the day-change dollar value from a holdings row. */
-export function extractDayChange(row: any): number | null {
-  const val = row?.dayChange?.val;
-  return isFiniteNumber(val) ? val : null;
-}
-
-/** Extract the gain/loss dollar value from a holdings row. */
-export function extractGainLoss(row: any): number | null {
-  const val = row?.gainLoss?.gainLossDlr ?? row?.gainLoss?.val;
-  return isFiniteNumber(val) ? val : null;
-}
-
-/** Extract the cost basis value from a holdings row. */
+/** Cost basis is REST-snapshot-owned; read directly. */
 export function extractCostBasis(row: any): number | null {
-  const val = row?.costBasis?.cstBasis ?? row?.costBasis?.val;
-  return isFiniteNumber(val) ? val : null;
+  const cb = row?.costBasis;
+  if (!cb) return null;
+  const val = cb.cstBasis ?? cb.val;
+  return typeof val === "number" && Number.isFinite(val) ? val : null;
 }
 
-/** Extract the market value from a holdings row. */
-export function extractMarketValue(row: any): number | null {
-  const val = row?.marketValue?.val;
-  return isFiniteNumber(val) ? val : null;
-}
-
-/** Extract the quantity from a holdings row. */
+/** Quantity is REST-snapshot-owned; read directly. */
 export function extractQty(row: any): number | null {
   const qty = row?.qty?.qty ?? row?.qty?.val;
   return typeof qty === "number" ? qty : null;

@@ -6,6 +6,10 @@ import {
   parseOptionContractMeta,
 } from "../../../../shared/utils/domain/holdingsKeys";
 import { safeDiv } from "../../../../shared/utils/math/guards";
+import {
+  getDisplayPrice,
+  getMarketValueDol,
+} from "../../../../shared/utils/domain/priceDerivation";
 
 // Pre-split path cache to avoid repeated string.split() allocations
 const pathCache = new Map<string, string[]>();
@@ -122,7 +126,7 @@ export function computeDerivedMetrics(row: HoldingsRow): DerivedMetricsRow {
       getNestedValue(row, "qty.qtyBeforeSplt"),
   );
 
-  const marketValue = parseMetricValue(getNestedValue(row, "marketValue.val"));
+  const marketValue = getMarketValueDol(row);
 
   const delta = asGreekOrNull(getNestedValue(row, "delta.val"));
   const gamma = asGreekOrNull(getNestedValue(row, "gamma.val"));
@@ -151,11 +155,10 @@ export function computeDerivedMetrics(row: HoldingsRow): DerivedMetricsRow {
     dayHigh != null && dayLow != null ? dayHigh - dayLow : null;
   const dayRangePct = safeDiv(dayRangeDol, close);
 
-  const lastPrice = parseMetricValue(
-    getNestedValue(row, "lastPrice.val") ??
-      getNestedValue(row, "price.price") ??
-      getNestedValue(row, "price.val"),
-  );
+  // Use the asset-type-aware display price (stocks favour real-time streamer
+  // lastPrice; options favour the REST snapshot mark). This is the canonical
+  // notion of "this row's current price" — see priceDerivation.ts.
+  const lastPrice = getDisplayPrice(row);
   const underlyingPriceCandidate = parseMetricValue(
     getNestedValue(row, "underlyingPrice") ??
       getNestedValue(row, "quote.underlyingPrice"),

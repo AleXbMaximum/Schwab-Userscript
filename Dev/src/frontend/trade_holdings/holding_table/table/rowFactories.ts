@@ -1,6 +1,7 @@
 import type { HoldingsTableColumnId } from "../../../../shared/types/holdingsTableColumns";
 import type { RowRenderData, TableUpdateContext } from "../types";
 import { formatGroupTotalsDisplayValues as buildGroupDisplayValues } from "../formatting/groupTotalsFormatter";
+import { getDisplayPrice } from "../../../../shared/utils/domain/priceDerivation";
 import { getVal } from "../utils/valueAccess";
 import { buildBadgeSignature } from "./assetBadges";
 import { getRowValuesWithContext } from "./rowValues";
@@ -24,9 +25,7 @@ export const buildTickerSummaryRow = (
   };
 
   const priceVal = equityRow
-    ? (getVal(equityRow as any, "lastPrice.val") ??
-      getVal(equityRow as any, "price.price") ??
-      getVal(equityRow as any, "price.val"))
+    ? (getDisplayPrice(equityRow) ?? null)
     : (agg?.underlyingPrice ?? null);
 
   const syntheticRow = {
