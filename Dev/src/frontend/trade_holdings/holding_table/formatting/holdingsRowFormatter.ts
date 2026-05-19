@@ -1,5 +1,15 @@
 import type{ DerivedMetricsRow, WarningCell } from "shared/types/derived";
 import { isOption } from "../../../../shared/utils/domain/holdingsKeys";
+import {
+  getDisplayPrice,
+  getDayChangeDol,
+  getDayChangePct,
+  getGainLossDol,
+  getGainLossPct,
+  getMarketValueDol,
+  getPriceChngDol,
+  getPriceChngPct,
+} from "../../../../shared/utils/domain/priceDerivation";
 import { toFiniteNumberOrNull as asNumberOrNull } from "../../../../backend/core/network/schwab/parsing/numberParsers";
 import {
   formatOptionSymbol,
@@ -45,10 +55,16 @@ export function formatHoldingsRowDisplayValues(
 
   const name = d.description?.lbl ?? d.name ?? "";
 
-  const price =
-    getVal(d, "price.price") ??
-    getVal(d, "price.val") ??
-    getVal(d, "lastPrice.val");
+  // All display values come from the canonical priceDerivation helpers so
+  // every renderer agrees on the asset-type-aware price source.
+  const price = getDisplayPrice(d);
+  const priceChng = getPriceChngDol(d);
+  const priceChngPct = getPriceChngPct(d);
+  const dayChangeDol = getDayChangeDol(d);
+  const dayChangePct = getDayChangePct(d);
+  const gainLossDol = getGainLossDol(d);
+  const gainLossPct = getGainLossPct(d);
+  const marketValueDol = getMarketValueDol(d);
 
   const bid = getVal(d, "bid.val");
   const ask = getVal(d, "ask.val");
@@ -116,15 +132,15 @@ export function formatHoldingsRowDisplayValues(
     /* 10 */ s?.(10) ? DASH : formatCurrency(getVal(d, "costBasis.cstPerShr")),
     /* 11 */ s?.(11)
       ? DASH
-      : formatPctOrDash(getVal(d, "priceChngPrc.val"), { showSign: true }),
+      : formatPctOrDash(priceChngPct, { showSign: true }),
     /* 12 */ s?.(12)
       ? DASH
-      : formatNumOrDash(getVal(d, "priceChng.val"), { showSign: true }),
+      : formatNumOrDash(priceChng, { showSign: true }),
     /* 13 */ s?.(13)
       ? DASH
       : isSummaryRow && derivedAny?.dayChangePercent != null
         ? formatPctOrDash(derivedAny.dayChangePercent, { showSign: true })
-        : formatPctOrDash(getVal(d, "dayChngPerc.val"), { showSign: true }),
+        : formatPctOrDash(dayChangePct, { showSign: true }),
     /* 14 */ s?.(14)
       ? DASH
       : pv(
@@ -132,7 +148,7 @@ export function formatHoldingsRowDisplayValues(
             ? formatNumOrDash(sv(derivedAny.totalDayChangeDollar), {
                 showSign: true,
               })
-            : formatNumOrDash(sv(getVal(d, "dayChange.val") as number | null), {
+            : formatNumOrDash(sv(dayChangeDol), {
                 showSign: true,
               }),
         ),
@@ -154,27 +170,19 @@ export function formatHoldingsRowDisplayValues(
             ? formatNumOrDash(sv(derivedAny.totalGainLossDollar), {
                 showSign: true,
               })
-            : formatNumOrDash(
-                sv(
-                  (getVal(d, "gainLoss.gainLossDlr") ??
-                    getVal(d, "gainLoss.val")) as number | null,
-                ),
-                { showSign: true },
-              ),
+            : formatNumOrDash(sv(gainLossDol), { showSign: true }),
         ),
     /* 17 */ s?.(17)
       ? DASH
       : isSummaryRow && derivedAny?.gainLossPercent != null
         ? formatPctOrDash(derivedAny.gainLossPercent, { showSign: true })
-        : formatPctOrDash(getVal(d, "gainLoss.gainLossPct"), {
-            showSign: true,
-          }),
+        : formatPctOrDash(gainLossPct, { showSign: true }),
     /* 18 */ s?.(18)
       ? DASH
       : pv(
           isSummaryRow && summaryMarketValue != null
             ? formatCurrency(sv(summaryMarketValue))
-            : formatCurrency(sv(getVal(d, "marketValue.val") as number | null)),
+            : formatCurrency(sv(marketValueDol)),
         ),
     /* 19 */ s?.(19) ? DASH : pctOfAcctDisplay,
     /* 20 */ s?.(20) ? DASH : marginReqDisplay,
