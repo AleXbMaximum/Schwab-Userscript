@@ -21553,17 +21553,19 @@ function formatCompactDollar(value, options = {}) {
     unicodeMinus = false,
     nullText = "--",
     dollar = true,
-    decimals = 1
+    decimals = 1,
+    lowerSuffix = false
   } = options;
   if (value == null || !Number.isFinite(value)) return nullText;
   const abs = Math.abs(value);
   const minus = unicodeMinus ? "\u2212" : "-";
   const prefix = value < 0 ? minus : sign && value > 0 ? "+" : "";
   const d = dollar ? "$" : "";
-  if (abs >= 1e12) return `${prefix}${d}${(abs / 1e12).toFixed(decimals)}T`;
-  if (abs >= 1e9) return `${prefix}${d}${(abs / 1e9).toFixed(decimals)}B`;
-  if (abs >= 1e6) return `${prefix}${d}${(abs / 1e6).toFixed(decimals)}M`;
-  if (abs >= 1e3) return `${prefix}${d}${(abs / 1e3).toFixed(decimals)}K`;
+  const [k, m, b, t] = lowerSuffix ? ["k", "m", "b", "t"] : ["K", "M", "B", "T"];
+  if (abs >= 1e12) return `${prefix}${d}${(abs / 1e12).toFixed(decimals)}${t}`;
+  if (abs >= 1e9) return `${prefix}${d}${(abs / 1e9).toFixed(decimals)}${b}`;
+  if (abs >= 1e6) return `${prefix}${d}${(abs / 1e6).toFixed(decimals)}${m}`;
+  if (abs >= 1e3) return `${prefix}${d}${(abs / 1e3).toFixed(decimals)}${k}`;
   return `${prefix}${d}${abs.toFixed(0)}`;
 }
 
@@ -22902,7 +22904,286 @@ function renderNewsCard(item, options) {
   }
   return card;
 }
+;// ./src/frontend/news_page/components/virtualNewsList.ts
+// Variable-height windowed list for news cards.
+//
+// Inspired by AmexOfferMax's VirtualTable, but news cards have free-form
+// heights (title wraps, summary present/absent, badge row wraps), so we
+// can't rely on a fixed rowHeight. Instead we measure each rendered card,
+// cache its height keyed by item id (so values survive sort/filter
+// re-renders), and recompute prefix sums when measurements change. A
+// ResizeObserver keeps cached heights in sync if a card later changes
+// size (e.g., NEW badge gets removed on hover-to-mark-read).
+
+const DEFAULT_ESTIMATED_HEIGHT = 120;
+const DEFAULT_BUFFER_PX = 240;
+const DEFAULT_GAP = 8;
+class VirtualNewsList {
+  items = [];
+  keys = [];
+  heightByKey = new Map();
+  offsets = [0];
+  rendered = new Map();
+  elToKey = new WeakMap();
+  resizeObserver = null;
+  rafScheduled = false;
+  destroyed = false;
+  constructor(opts) {
+    this.scrollContainer = opts.scrollContainer;
+    this.renderItem = opts.renderItem;
+    this.getItemKey = opts.getItemKey;
+    this.estimatedHeight = opts.estimatedHeight ?? DEFAULT_ESTIMATED_HEIGHT;
+    this.bufferPx = opts.bufferPx ?? DEFAULT_BUFFER_PX;
+    this.gap = opts.gap ?? DEFAULT_GAP;
+    this.viewport = document.createElement("div");
+    this.viewport.style.cssText = "position: relative; width: 100%;";
+    this.spacer = document.createElement("div");
+    this.spacer.style.cssText = "width: 100%; height: 0px; pointer-events: none;";
+    this.viewport.appendChild(this.spacer);
+    this.scrollHandler = () => this.schedule();
+    this.windowResizeHandler = () => this.schedule();
+    this.scrollContainer.addEventListener("scroll", this.scrollHandler, {
+      passive: true
+    });
+    window.addEventListener("resize", this.windowResizeHandler, {
+      passive: true
+    });
+    if (typeof ResizeObserver !== "undefined") {
+      this.resizeObserver = new ResizeObserver(entries => this.handleResize(entries));
+      // Observe the scroll container so that show/hide (display:none on a
+      // collapsible parent) or layout reflows re-trigger a window
+      // recomputation; pure scroll/resize listeners miss those.
+      this.resizeObserver.observe(this.scrollContainer);
+    }
+  }
+  getElement() {
+    return this.viewport;
+  }
+  setItems(items, opts) {
+    // Anchor-based scroll preservation. When the data layer pushes a fresh
+    // list (new news arrived), we don't want the user to be yanked back to
+    // the top. Snapshot the topmost visible rendered card and the scroll
+    // state *before* we mutate keys/offsets, so we can re-pin that same
+    // card to its old screen position after the recompute.
+    let anchor = null;
+    if (opts?.preserveScroll && this.scrollContainer.clientHeight > 0 && this.scrollContainer.scrollTop > 5 && this.keys.length > 0 && this.rendered.size > 0) {
+      const containerRect = this.scrollContainer.getBoundingClientRect();
+      let bestKey = null;
+      let bestScore = Number.POSITIVE_INFINITY;
+      for (const [key, el] of this.rendered) {
+        const delta = el.getBoundingClientRect().top - containerRect.top;
+        // Prefer the topmost card that is still visible (smallest positive
+        // delta); fall back to the closest above the fold if everything's
+        // scrolled above.
+        const score = delta >= 0 ? delta : -delta + 1e6;
+        if (score < bestScore) {
+          bestScore = score;
+          bestKey = key;
+        }
+      }
+      if (bestKey !== null) {
+        const oldIndex = this.keys.indexOf(bestKey);
+        if (oldIndex >= 0) {
+          anchor = {
+            key: bestKey,
+            oldOffset: this.offsets[oldIndex],
+            oldScrollTop: this.scrollContainer.scrollTop
+          };
+        }
+      }
+    }
+    this.items = items;
+    this.keys = items.map(it => this.getItemKey(it));
+
+    // Drop height entries for items no longer present so the map doesn't
+    // grow unbounded across days of news churn.
+    const keySet = new Set(this.keys);
+    for (const k of Array.from(this.heightByKey.keys())) {
+      if (!keySet.has(k)) this.heightByKey.delete(k);
+    }
+
+    // Unmount cards that fell out of the new list (e.g., filter changed).
+    for (const [k, el] of Array.from(this.rendered.entries())) {
+      if (!keySet.has(k)) {
+        this.resizeObserver?.unobserve(el);
+        el.remove();
+        this.rendered.delete(k);
+      }
+    }
+    this.recomputeOffsets();
+    if (!opts?.preserveScroll) {
+      // Match the prior `innerHTML = ""` behavior, which collapsed scroll
+      // height and effectively jumped to top.
+      this.scrollContainer.scrollTop = 0;
+    } else if (anchor !== null) {
+      const newIndex = this.keys.indexOf(anchor.key);
+      if (newIndex >= 0) {
+        const newOffset = this.offsets[newIndex];
+        this.scrollContainer.scrollTop = Math.max(0, anchor.oldScrollTop + (newOffset - anchor.oldOffset));
+      }
+    }
+    // else (preserveScroll true, no anchor): user was at the top or the
+    // list was empty — leave scrollTop alone so prepended items naturally
+    // come into view.
+
+    this.update();
+  }
+  destroy() {
+    this.destroyed = true;
+    this.scrollContainer.removeEventListener("scroll", this.scrollHandler);
+    window.removeEventListener("resize", this.windowResizeHandler);
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
+    for (const el of this.rendered.values()) el.remove();
+    this.rendered.clear();
+    this.viewport.remove();
+  }
+  schedule() {
+    if (this.rafScheduled || this.destroyed) return;
+    this.rafScheduled = true;
+    requestAnimationFrame(() => {
+      this.rafScheduled = false;
+      if (!this.destroyed) this.update();
+    });
+  }
+  recomputeOffsets() {
+    const n = this.keys.length;
+    const offsets = new Array(n + 1);
+    offsets[0] = 0;
+    for (let i = 0; i < n; i++) {
+      const h = this.heightByKey.get(this.keys[i]) ?? this.estimatedHeight;
+      offsets[i + 1] = offsets[i] + h + this.gap;
+    }
+    this.offsets = offsets;
+    // Trim the trailing gap from total height so we don't reserve dead
+    // space below the last card.
+    const total = n > 0 ? offsets[n] - this.gap : 0;
+    this.spacer.style.height = `${Math.max(0, total)}px`;
+  }
+  update() {
+    if (this.destroyed) return;
+    if (this.keys.length === 0) {
+      for (const [k, el] of Array.from(this.rendered.entries())) {
+        this.resizeObserver?.unobserve(el);
+        el.remove();
+        this.rendered.delete(k);
+      }
+      return;
+    }
+
+    // Use bounding rects so we don't depend on the scroll container being
+    // an `offsetParent` (most of our scroll containers aren't positioned,
+    // which made the prior `offsetTop` math drift by hundreds of pixels).
+    const containerRect = this.scrollContainer.getBoundingClientRect();
+    const viewportRect = this.viewport.getBoundingClientRect();
+    const visibleTopInViewport = containerRect.top - viewportRect.top;
+    const visibleBottomInViewport = containerRect.bottom - viewportRect.top;
+    const total = this.offsets[this.offsets.length - 1] ?? 0;
+    const visibleTop = Math.max(0, Math.min(total, visibleTopInViewport - this.bufferPx));
+    const visibleBottom = Math.max(0, Math.min(total, visibleBottomInViewport + this.bufferPx));
+    const start = this.findIndexAt(visibleTop);
+    const end = Math.min(this.keys.length, this.findIndexAt(visibleBottom) + 1);
+    const visibleKeys = new Set();
+    for (let i = start; i < end; i++) visibleKeys.add(this.keys[i]);
+    for (const [k, el] of Array.from(this.rendered.entries())) {
+      if (!visibleKeys.has(k)) {
+        this.resizeObserver?.unobserve(el);
+        el.remove();
+        this.rendered.delete(k);
+      }
+    }
+    for (let i = start; i < end; i++) {
+      const key = this.keys[i];
+      let el = this.rendered.get(key);
+      if (!el) {
+        el = this.renderItem(this.items[i], i);
+        el.style.position = "absolute";
+        el.style.left = "0";
+        el.style.right = "0";
+        this.rendered.set(key, el);
+        this.elToKey.set(el, key);
+        this.viewport.appendChild(el);
+        this.resizeObserver?.observe(el);
+      }
+      el.style.top = `${this.offsets[i]}px`;
+    }
+
+    // After mounting, take a measurement pass. Estimated heights are
+    // almost always wrong on the first paint of a new item; updating now
+    // (instead of waiting for the ResizeObserver tick) keeps the spacer
+    // close to truthful and avoids end-of-list "phantom" scrollbar
+    // travel.
+    this.measureRendered();
+  }
+  measureRendered() {
+    let dirty = false;
+    for (const [key, el] of this.rendered) {
+      const measured = el.offsetHeight;
+      if (measured <= 0) continue;
+      const prev = this.heightByKey.get(key);
+      if (prev !== measured) {
+        this.heightByKey.set(key, measured);
+        dirty = true;
+      }
+    }
+    if (dirty) {
+      this.recomputeOffsets();
+      this.repositionRendered();
+      // Heights changed → visible window may have shifted. Schedule one
+      // more pass so newly-uncovered items get mounted next frame.
+      this.schedule();
+    }
+  }
+  repositionRendered() {
+    const keyToIndex = new Map();
+    for (let i = 0; i < this.keys.length; i++) keyToIndex.set(this.keys[i], i);
+    for (const [key, el] of this.rendered) {
+      const i = keyToIndex.get(key);
+      if (i === undefined) continue;
+      el.style.top = `${this.offsets[i]}px`;
+    }
+  }
+  findIndexAt(offset) {
+    const n = this.keys.length;
+    if (n === 0) return 0;
+    let lo = 0;
+    let hi = n;
+    while (lo < hi) {
+      const mid = lo + hi >>> 1;
+      if (this.offsets[mid + 1] <= offset) lo = mid + 1;else hi = mid;
+    }
+    return Math.max(0, Math.min(n - 1, lo));
+  }
+  handleResize(entries) {
+    if (this.destroyed) return;
+    let cardsDirty = false;
+    let containerResized = false;
+    for (const entry of entries) {
+      if (entry.target === this.scrollContainer) {
+        containerResized = true;
+        continue;
+      }
+      const key = this.elToKey.get(entry.target);
+      if (!key) continue;
+      // Use offsetHeight (not contentRect) so border/padding land in the
+      // measurement, matching how we lay out cards in the viewport.
+      const measured = entry.target.offsetHeight;
+      if (measured <= 0) continue;
+      const prev = this.heightByKey.get(key);
+      if (prev !== measured) {
+        this.heightByKey.set(key, measured);
+        cardsDirty = true;
+      }
+    }
+    if (cardsDirty) {
+      this.recomputeOffsets();
+      this.repositionRendered();
+    }
+    if (cardsDirty || containerResized) this.schedule();
+  }
+}
 ;// ./src/frontend/snapshot/snapshotNewsSection.ts
+
 
 
 
@@ -22992,6 +23273,39 @@ function createSnapshotNewsSection(openNewsPage) {
   const listWrap = createElement_ui_createElement("div", {
     styleString: `display:flex; flex-direction:column; gap:${DS_SPACING.sm};` + " flex:1 1 auto; min-height:0; overflow-y:auto;" + " padding-right:2px;"
   });
+  const emptyEl = createElement_ui_createElement("div", {
+    text: "No recent news.",
+    styleString: DS_TYPOGRAPHY.caption + ` padding:${DS_SPACING.md} ${DS_SPACING.sm}; text-align:center;` + " border:1px dashed var(--ax-border-strong); border-radius: var(--ax-radius-md);" + " flex-shrink: 0; display: none;"
+  });
+  listWrap.appendChild(emptyEl);
+  let currentDisplay = [];
+  let currentNewCount = 0;
+  const updateHeader = (shownCount, newCount) => {
+    countEl.textContent = `${shownCount} shown`;
+    if (newCount > 0) {
+      newCountEl.textContent = `${newCount} new`;
+      newCountEl.style.display = "inline-block";
+    } else {
+      newCountEl.style.display = "none";
+    }
+  };
+  const virtualList = new VirtualNewsList({
+    scrollContainer: listWrap,
+    getItemKey: item => item.id,
+    estimatedHeight: 72,
+    gap: 4,
+    renderItem: item => renderNewsCard(item, {
+      density: "compact",
+      onMarkRead: id => {
+        if (currentNewCount > 0) {
+          currentNewCount -= 1;
+          updateHeader(currentDisplay.length, currentNewCount);
+        }
+        void newsService.markRead([id]);
+      }
+    })
+  });
+  listWrap.appendChild(virtualList.getElement());
   const syncCollapsedState = () => {
     listWrap.style.display = isCollapsed ? "none" : "flex";
     collapseBtn.textContent = isCollapsed ? "Expand" : "Collapse";
@@ -23003,46 +23317,26 @@ function createSnapshotNewsSection(openNewsPage) {
   });
   section.appendChild(headerRow);
   section.appendChild(listWrap);
-  const updateHeader = (shownCount, newCount) => {
-    countEl.textContent = `${shownCount} shown`;
-    if (newCount > 0) {
-      newCountEl.textContent = `${newCount} new`;
-      newCountEl.style.display = "inline-block";
-    } else {
-      newCountEl.style.display = "none";
-    }
-  };
-  const renderEmptyState = () => {
-    listWrap.appendChild(createElement_ui_createElement("div", {
-      text: "No recent news.",
-      styleString: DS_TYPOGRAPHY.caption + ` padding:${DS_SPACING.md} ${DS_SPACING.sm}; text-align:center;` + " border:1px dashed var(--ax-border-strong); border-radius: var(--ax-radius-md);"
-    }));
-  };
   const render = items => {
     const sorted = sortNewsItemsNewestFirst(items);
     // Pin unread headlines so high-priority items survive the
     // SNAPSHOT_NEWS_MAX_ITEMS slice; ordering falls back to chronological
     // once the user marks them read.
     const display = pinUnreadHeadlines(sorted).slice(0, SNAPSHOT_NEWS_MAX_ITEMS);
-    let newCount = display.filter(i => i.isNew).length;
-    updateHeader(display.length, newCount);
-    listWrap.innerHTML = "";
+    currentDisplay = display;
+    currentNewCount = display.filter(i => i.isNew).length;
+    updateHeader(display.length, currentNewCount);
     if (display.length === 0) {
-      renderEmptyState();
-      syncCollapsedState();
-      return;
-    }
-    for (const item of display) {
-      listWrap.appendChild(renderNewsCard(item, {
-        density: "compact",
-        onMarkRead: id => {
-          if (newCount > 0) {
-            newCount -= 1;
-            updateHeader(display.length, newCount);
-          }
-          void newsService.markRead([id]);
-        }
-      }));
+      emptyEl.style.display = "";
+      virtualList.setItems([]);
+    } else {
+      emptyEl.style.display = "none";
+      // Snapshot updates are always data-driven (subscription pushes,
+      // never a user filter change), so anchor the user's scroll position
+      // rather than yanking them to the top whenever fresh news arrives.
+      virtualList.setItems(display, {
+        preserveScroll: true
+      });
     }
     syncCollapsedState();
   };
@@ -23051,7 +23345,7 @@ function createSnapshotNewsSection(openNewsPage) {
     element: section,
     update: render,
     destroy: () => {
-      listWrap.innerHTML = "";
+      virtualList.destroy();
     }
   };
 }
@@ -25401,6 +25695,7 @@ function drawCandlesticks(ctx, buckets, toX, toY, candleWidthPx) {
 
 
 
+
 /** SMA color palette: primary (orange), secondary (lighter amber). */
 const SMA_COLORS = ["rgba(255,149,0,0.85)", "rgba(200,120,50,0.7)"];
 
@@ -25552,11 +25847,9 @@ function drawIndexOverlayLines(ctx, overlayLines, startTs, endTs, toX, toY, char
  */
 function formatValueLabel(value, kind) {
   if (kind === "percent") return `${(value * 100).toFixed(2)}%`;
-  if (kind === "currency") {
-    const abs = Math.abs(value);
-    if (abs >= 1000) return `$${(value / 1000).toFixed(1)}k`;
-    return `$${value.toFixed(0)}`;
-  }
+  if (kind === "currency") return formatCompactDollar(value, {
+    lowerSuffix: true
+  });
   return value.toFixed(2);
 }
 
@@ -25750,7 +26043,10 @@ function formatMetricValue(metric, value, forAxis = false) {
       return signedNumber(value, forAxis ? 1 : 2);
     default:
       if (isShareMasked()) return SHARE_MASKED_TEXT;
-      return signedCurrency(value, forAxis ? 0 : Math.abs(value) >= 1000 ? 0 : 2);
+      if (forAxis) return formatCompactDollar(value, {
+        lowerSuffix: true
+      });
+      return signedCurrency(value, Math.abs(value) >= 1000 ? 0 : 2);
   }
 }
 function formatTimeLabel(ts, rangeDurationMs, dateOnly = false) {
@@ -31880,6 +32176,7 @@ function buildAISummaryMenu(deps) {
 
 
 
+
 // ── Main panel ──────────────────────────────────────────────────────────────
 
 function openNewsPanel(symbol) {
@@ -31972,6 +32269,17 @@ function openNewsPanel(symbol) {
   const content = createElement_ui_createElement("div", {
     styleString: "flex: 1; overflow-y: auto; padding: 14px 18px; display: flex; flex-direction: column; gap: 8px;"
   });
+  const countEl = createElement_ui_createElement("div", {
+    styleString: "font-size: 11px; color: var(--ios-text-secondary); flex-shrink: 0;"
+  });
+  countEl.setAttribute("data-news-count", "");
+  countEl.style.display = "none";
+  const placeholderEl = createElement_ui_createElement("div", {
+    text: "Loading...",
+    styleString: "font-size: 13px; color: var(--ios-text-secondary); text-align: center; padding: 24px; flex-shrink: 0;"
+  });
+  content.appendChild(countEl);
+  content.appendChild(placeholderEl);
 
   // ── AI summary area (hidden by default) ─────────────────────────────────
   const aiSummaryArea = createElement_ui_createElement("div", {
@@ -31988,11 +32296,38 @@ function openNewsPanel(symbol) {
     modal.style.opacity = "1";
   });
   let unsubNews = null;
+  let currentFiltered = [];
+  const formatCount = items => {
+    const newCount = items.filter(i => i.isNew).length;
+    const asOf = new Date().toLocaleTimeString("en-US", {
+      timeZone: APP_TIMEZONE,
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hour12: false
+    });
+    return `${items.length} articles` + (newCount > 0 ? ` · ${newCount} new` : "") + ` · as of ${asOf}`;
+  };
+  const handleItemRead = id => {
+    void newsService.markRead([id]);
+    countEl.textContent = formatCount(currentFiltered);
+  };
+  const virtualList = new VirtualNewsList({
+    scrollContainer: content,
+    getItemKey: item => item.id,
+    renderItem: item => renderNewsCard(item, {
+      onMarkRead: handleItemRead
+    })
+  });
+  content.appendChild(virtualList.getElement());
   const closeModal = () => {
     if (unsubNews) unsubNews();
     modal.style.transform = "scale(0.96)";
     modal.style.opacity = "0";
-    setTimeout(() => overlay.remove(), 250);
+    setTimeout(() => {
+      virtualList.destroy();
+      overlay.remove();
+    }, 250);
   };
   closeBtn.addEventListener("click", closeModal);
   overlay.addEventListener("click", e => {
@@ -32005,61 +32340,31 @@ function openNewsPanel(symbol) {
     filtered = filtered.filter(i => matchesNewsSourceFilter(i, activeFilter));
     return sortNewsItemsNewestFirst(filtered);
   };
-  const renderList = () => {
-    content.innerHTML = "";
+  const renderList = renderOpts => {
     const filtered = getFiltered();
+    currentFiltered = filtered;
     if (filtered.length === 0) {
-      content.appendChild(createElement_ui_createElement("div", {
-        text: allItems.length === 0 ? "Loading..." : selectedSymbol ? `No tagged articles for ${selectedSymbol}.` : "No articles for this filter.",
-        styleString: "font-size: 13px; color: var(--ios-text-secondary); text-align: center; padding: 24px;"
-      }));
+      countEl.style.display = "none";
+      placeholderEl.style.display = "";
+      placeholderEl.textContent = allItems.length === 0 ? "Loading..." : selectedSymbol ? `No tagged articles for ${selectedSymbol}.` : "No articles for this filter.";
+      virtualList.setItems([]);
       return;
     }
-    const newCount = filtered.filter(i => i.isNew).length;
-    const countEl = createElement_ui_createElement("div", {
-      text: `${filtered.length} articles` + (newCount > 0 ? ` \u00b7 ${newCount} new` : "") + ` \u00b7 as of ${new Date().toLocaleTimeString("en-US", {
-        hour: "2-digit",
-        minute: "2-digit",
-        second: "2-digit",
-        hour12: false
-      })}`,
-      styleString: "font-size: 11px; color: var(--ios-text-secondary);"
-    });
-    countEl.setAttribute("data-news-count", "");
-    content.appendChild(countEl);
-    const handleItemRead = id => {
-      void newsService.markRead([id]);
-      // Update the count display inline
-      const newCount = filtered.filter(i => i.isNew).length;
-      const countEl = content.querySelector("[data-news-count]");
-      if (countEl) {
-        countEl.textContent = `${filtered.length} articles` + (newCount > 0 ? ` \u00b7 ${newCount} new` : "") + ` \u00b7 as of ${new Date().toLocaleTimeString("en-US", {
-          hour: "2-digit",
-          minute: "2-digit",
-          second: "2-digit",
-          hour12: false
-        })}`;
-      }
-    };
-    for (const item of filtered) {
-      content.appendChild(renderNewsCard(item, {
-        onMarkRead: handleItemRead
-      }));
-    }
+    placeholderEl.style.display = "none";
+    countEl.style.display = "";
+    countEl.textContent = formatCount(filtered);
+    virtualList.setItems(filtered, renderOpts);
   };
 
   // ── Subscribe to newsService (after renderList is defined) ────────────────
   unsubNews = newsService.subscribe(newItems => {
     allItems = sortNewsItemsNewestFirst(newItems);
-    renderList();
+    renderList({
+      preserveScroll: true
+    });
   });
-
-  // If subscribe didn't fire synchronously (no cached items), show placeholder
   if (allItems.length === 0) {
-    content.appendChild(createElement_ui_createElement("div", {
-      text: "Waiting for news data...",
-      styleString: "font-size: 13px; color: var(--ios-text-secondary); text-align: center; padding: 24px;"
-    }));
+    placeholderEl.textContent = "Waiting for news data...";
   }
 }
 ;// ./src/backend/computation/rebalance/RebalanceCalculator.ts
@@ -76946,6 +77251,7 @@ function buildAIWorkspace(deps) {
 
 
 
+
 const news_page_page_log = logService.namespace("render");
 
 // ── Page ────────────────────────────────────────────────────────────────────
@@ -77064,7 +77370,9 @@ function news_renderPage(_ctx) {
     setAllItems: items => {
       allItems = items;
     },
-    renderList: () => renderList()
+    renderList: () => renderList({
+      preserveScroll: true
+    })
   });
   aiCol.appendChild(aiWorkspace.aiShell);
 
@@ -77158,46 +77466,58 @@ function news_renderPage(_ctx) {
     styleString: "flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 8px;" + " padding-right: 4px;"
   });
   newsShell.appendChild(content);
-  const renderList = () => {
-    content.innerHTML = "";
+  const placeholderEl = createElement_ui_createElement("div", {
+    text: "Waiting for news data...",
+    styleString: "font-size: 13px; color: var(--ios-text-secondary); text-align: center; padding: 40px; flex-shrink: 0;"
+  });
+  content.appendChild(placeholderEl);
+  const handleItemRead = id => {
+    void newsService.markRead([id]);
+    updateStatus();
+  };
+  const buildRow = item => {
+    const row = createElement_ui_createElement("div", {
+      styleString: "display: flex; align-items: flex-start; gap: 8px;"
+    });
+    const selectBox = createElement_ui_createElement("input", {
+      props: {
+        type: "checkbox"
+      },
+      styleString: "width: 14px; height: 14px; margin-top: 9px; cursor: pointer; flex-shrink: 0;"
+    });
+    selectBox.checked = selectedIds.has(item.id);
+    selectBox.addEventListener("click", e => e.stopPropagation());
+    selectBox.addEventListener("change", () => {
+      if (selectBox.checked) selectedIds.add(item.id);else selectedIds.delete(item.id);
+      syncAIScope(getFiltered());
+      updateStatus();
+    });
+    const card = renderNewsCard(item, {
+      onMarkRead: handleItemRead
+    });
+    card.style.flex = "1";
+    row.appendChild(selectBox);
+    row.appendChild(card);
+    return row;
+  };
+  const virtualList = new VirtualNewsList({
+    scrollContainer: content,
+    getItemKey: item => item.id,
+    renderItem: item => buildRow(item)
+  });
+  content.appendChild(virtualList.getElement());
+  cleanups.push(() => virtualList.destroy());
+  const renderList = renderOpts => {
     const filtered = getFiltered();
     syncAIScope(filtered);
     if (filtered.length === 0) {
-      content.appendChild(createElement_ui_createElement("div", {
-        text: allItems.length === 0 ? "Waiting for news data..." : "No articles match your filter.",
-        styleString: "font-size: 13px; color: var(--ios-text-secondary); text-align: center; padding: 40px;"
-      }));
+      placeholderEl.style.display = "";
+      placeholderEl.textContent = allItems.length === 0 ? "Waiting for news data..." : "No articles match your filter.";
+      virtualList.setItems([]);
       return;
     }
-    const handleItemRead = id => {
-      void newsService.markRead([id]);
-      updateStatus();
-    };
-    for (const item of filtered) {
-      const row = createElement_ui_createElement("div", {
-        styleString: "display: flex; align-items: flex-start; gap: 8px;"
-      });
-      const selectBox = createElement_ui_createElement("input", {
-        props: {
-          type: "checkbox"
-        },
-        styleString: "width: 14px; height: 14px; margin-top: 9px; cursor: pointer; flex-shrink: 0;"
-      });
-      selectBox.checked = selectedIds.has(item.id);
-      selectBox.addEventListener("click", e => e.stopPropagation());
-      selectBox.addEventListener("change", () => {
-        if (selectBox.checked) selectedIds.add(item.id);else selectedIds.delete(item.id);
-        syncAIScope(getFiltered());
-        updateStatus();
-      });
-      const card = renderNewsCard(item, {
-        onMarkRead: handleItemRead
-      });
-      card.style.flex = "1";
-      row.appendChild(selectBox);
-      row.appendChild(card);
-      content.appendChild(row);
-    }
+    placeholderEl.style.display = "none";
+    virtualList.setItems(filtered, renderOpts);
   };
   const markSelectedAsRead = () => {
     const ids = Array.from(selectedIds);
@@ -77210,7 +77530,9 @@ function news_renderPage(_ctx) {
     selectedIds.clear();
     void newsService.markRead(ids);
     updateStatus();
-    renderList();
+    renderList({
+      preserveScroll: true
+    });
   };
   markSelectedReadBtn.addEventListener("click", () => {
     markSelectedAsRead();
@@ -77235,7 +77557,9 @@ function news_renderPage(_ctx) {
     syncSelectionValidity();
     syncSymbolFilterOptions();
     updateStatus();
-    renderList();
+    renderList({
+      preserveScroll: true
+    });
   });
   cleanups.push(unsub);
 

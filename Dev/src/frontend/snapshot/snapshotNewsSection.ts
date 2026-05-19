@@ -11,6 +11,7 @@ import {
   sortNewsItemsNewestFirst,
 } from "../../backend/services/news/types";
 import { renderNewsCard } from "../news_page/components/newsCard";
+import { VirtualNewsList } from "../news_page/components/virtualNewsList";
 
 const SNAPSHOT_NEWS_MAX_ITEMS = 50;
 
@@ -131,6 +132,48 @@ export function createSnapshotNewsSection(
       " padding-right:2px;",
   });
 
+  const emptyEl = ui_createElement("div", {
+    text: "No recent news.",
+    styleString:
+      DS_TYPOGRAPHY.caption +
+      ` padding:${DS_SPACING.md} ${DS_SPACING.sm}; text-align:center;` +
+      " border:1px dashed var(--ax-border-strong); border-radius: var(--ax-radius-md);" +
+      " flex-shrink: 0; display: none;",
+  });
+  listWrap.appendChild(emptyEl);
+
+  let currentDisplay: UnifiedNewsItem[] = [];
+  let currentNewCount = 0;
+
+  const updateHeader = (shownCount: number, newCount: number) => {
+    countEl.textContent = `${shownCount} shown`;
+    if (newCount > 0) {
+      newCountEl.textContent = `${newCount} new`;
+      newCountEl.style.display = "inline-block";
+    } else {
+      newCountEl.style.display = "none";
+    }
+  };
+
+  const virtualList = new VirtualNewsList<UnifiedNewsItem>({
+    scrollContainer: listWrap,
+    getItemKey: (item) => item.id,
+    estimatedHeight: 72,
+    gap: 4,
+    renderItem: (item) =>
+      renderNewsCard(item, {
+        density: "compact",
+        onMarkRead: (id) => {
+          if (currentNewCount > 0) {
+            currentNewCount -= 1;
+            updateHeader(currentDisplay.length, currentNewCount);
+          }
+          void newsService.markRead([id]);
+        },
+      }),
+  });
+  listWrap.appendChild(virtualList.getElement());
+
   const syncCollapsedState = () => {
     listWrap.style.display = isCollapsed ? "none" : "flex";
     collapseBtn.textContent = isCollapsed ? "Expand" : "Collapse";
@@ -144,57 +187,25 @@ export function createSnapshotNewsSection(
   section.appendChild(headerRow);
   section.appendChild(listWrap);
 
-  const updateHeader = (shownCount: number, newCount: number) => {
-    countEl.textContent = `${shownCount} shown`;
-    if (newCount > 0) {
-      newCountEl.textContent = `${newCount} new`;
-      newCountEl.style.display = "inline-block";
-    } else {
-      newCountEl.style.display = "none";
-    }
-  };
-
-  const renderEmptyState = () => {
-    listWrap.appendChild(
-      ui_createElement("div", {
-        text: "No recent news.",
-        styleString:
-          DS_TYPOGRAPHY.caption +
-          ` padding:${DS_SPACING.md} ${DS_SPACING.sm}; text-align:center;` +
-          " border:1px dashed var(--ax-border-strong); border-radius: var(--ax-radius-md);",
-      }),
-    );
-  };
-
   const render = (items: UnifiedNewsItem[]) => {
     const sorted = sortNewsItemsNewestFirst(items);
     // Pin unread headlines so high-priority items survive the
     // SNAPSHOT_NEWS_MAX_ITEMS slice; ordering falls back to chronological
     // once the user marks them read.
     const display = pinUnreadHeadlines(sorted).slice(0, SNAPSHOT_NEWS_MAX_ITEMS);
-    let newCount = display.filter((i) => i.isNew).length;
-    updateHeader(display.length, newCount);
+    currentDisplay = display;
+    currentNewCount = display.filter((i) => i.isNew).length;
+    updateHeader(display.length, currentNewCount);
 
-    listWrap.innerHTML = "";
     if (display.length === 0) {
-      renderEmptyState();
-      syncCollapsedState();
-      return;
-    }
-
-    for (const item of display) {
-      listWrap.appendChild(
-        renderNewsCard(item, {
-          density: "compact",
-          onMarkRead: (id) => {
-            if (newCount > 0) {
-              newCount -= 1;
-              updateHeader(display.length, newCount);
-            }
-            void newsService.markRead([id]);
-          },
-        }),
-      );
+      emptyEl.style.display = "";
+      virtualList.setItems([]);
+    } else {
+      emptyEl.style.display = "none";
+      // Snapshot updates are always data-driven (subscription pushes,
+      // never a user filter change), so anchor the user's scroll position
+      // rather than yanking them to the top whenever fresh news arrives.
+      virtualList.setItems(display, { preserveScroll: true });
     }
 
     syncCollapsedState();
@@ -205,7 +216,7 @@ export function createSnapshotNewsSection(
     element: section,
     update: render,
     destroy: () => {
-      listWrap.innerHTML = "";
+      virtualList.destroy();
     },
   };
 }

@@ -176,8 +176,13 @@ function createLogDevTools(): LogDevTools {
 }
 
 export function installLogDevTools(): void {
+  const tools = createLogDevTools();
   const w = window as any;
-  if (!w.__alexquantLog) {
-    w.__alexquantLog = createLogDevTools();
+  if (!w.__alexquantLog) w.__alexquantLog = tools;
+  const uw = (globalThis as any)?.unsafeWindow;
+  if (uw && !uw.__alexquantLog) {
+    try {
+      uw.__alexquantLog = tools;
+    } catch {}
   }
 }

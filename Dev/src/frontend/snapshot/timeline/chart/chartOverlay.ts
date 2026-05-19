@@ -3,6 +3,7 @@ import type { AccountHistoryPoint } from "../../../../backend/core/db/account/ac
 import type { SnapshotMetricDef, IndexOverlayLine } from "../timelineTypes";
 import { computeSMA } from "../data/dataUtils";
 import { SNAPSHOT_CHART_PAD } from "./chartTypes";
+import { formatCompactDollar } from "shared/utils/format/formatters";
 
 /** SMA color palette: primary (orange), secondary (lighter amber). */
 export const SMA_COLORS = [
@@ -186,11 +187,7 @@ export function drawIndexOverlayLines(
  */
 function formatValueLabel(value: number, kind: "currency" | "percent" | "beta"): string {
   if (kind === "percent") return `${(value * 100).toFixed(2)}%`;
-  if (kind === "currency") {
-    const abs = Math.abs(value);
-    if (abs >= 1000) return `$${(value / 1000).toFixed(1)}k`;
-    return `$${value.toFixed(0)}`;
-  }
+  if (kind === "currency") return formatCompactDollar(value, { lowerSuffix: true });
   return value.toFixed(2);
 }
 

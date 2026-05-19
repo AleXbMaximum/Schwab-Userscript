@@ -22,8 +22,6 @@ src/frontend/analysis_options/page.ts:148: Legacy time fields must not be used i
 src/frontend/analysis_options/savedView/savedViewSerializer.ts:107: Do not hardcode 'America/Chicago' outside shared/utils/time.ts — import APP_TIMEZONE instead
 src/frontend/analysis_visualize/timeseries/dual_overlay/DualTickerOverlay.ts:246: Locale-based date/time formatting must pass an explicit timeZone or use canonical formatters
 src/frontend/analysis_visualize/timeseries/moving_beta/MovingBetaChart.ts:362: Locale-based date/time formatting must pass an explicit timeZone or use canonical formatters
-src/frontend/news_page/panel/NewsPanel.ts:203: Locale-based date/time formatting must pass an explicit timeZone or use canonical formatters
-src/frontend/news_page/panel/NewsPanel.ts:218: Locale-based date/time formatting must pass an explicit timeZone or use canonical formatters
 src/frontend/snapshot/timeline/data/timeAxisMapping.ts:21: Do not hardcode 'America/Chicago' outside shared/utils/time.ts — import APP_TIMEZONE instead
 src/frontend/snapshot/timeline/data/timeAxisMapping.ts:274: Do not hardcode 'America/Chicago' outside shared/utils/time.ts — import APP_TIMEZONE instead
 src/frontend/snapshot/timeline/data/timeAxisMapping.ts:288: Do not hardcode 'America/Chicago' outside shared/utils/time.ts — import APP_TIMEZONE instead

@@ -11,9 +11,10 @@ import type {
   UnifiedNewsItem,
   NewsSourceType,
 } from "../../../backend/services/news/types";
-import { formatTimeAgo } from "shared/utils/time";
+import { APP_TIMEZONE, formatTimeAgo } from "shared/utils/time";
 import { renderNewsCard } from "../components/newsCard";
 import { toolbarBtn } from "../components/toolbarButton";
+import { VirtualNewsList } from "../components/virtualNewsList";
 import { NEWS_FILTER_PILLS } from "../shared/newsConstants";
 import { copyWithFlash } from "../shared/newsUtils";
 import { buildAISummaryMenu } from "../ai/AISummaryMenu";
@@ -133,6 +134,22 @@ export function openNewsPanel(symbol?: string | null): void {
       "flex: 1; overflow-y: auto; padding: 14px 18px; display: flex; flex-direction: column; gap: 8px;",
   });
 
+  const countEl = ui_createElement("div", {
+    styleString:
+      "font-size: 11px; color: var(--ios-text-secondary); flex-shrink: 0;",
+  });
+  countEl.setAttribute("data-news-count", "");
+  countEl.style.display = "none";
+
+  const placeholderEl = ui_createElement("div", {
+    text: "Loading...",
+    styleString:
+      "font-size: 13px; color: var(--ios-text-secondary); text-align: center; padding: 24px; flex-shrink: 0;",
+  });
+
+  content.appendChild(countEl);
+  content.appendChild(placeholderEl);
+
   // ── AI summary area (hidden by default) ─────────────────────────────────
   const aiSummaryArea = ui_createElement("div", {
     styleString:
@@ -152,12 +169,44 @@ export function openNewsPanel(symbol?: string | null): void {
   });
 
   let unsubNews: (() => void) | null = null;
+  let currentFiltered: UnifiedNewsItem[] = [];
+
+  const formatCount = (items: UnifiedNewsItem[]): string => {
+    const newCount = items.filter((i) => i.isNew).length;
+    const asOf = new Date().toLocaleTimeString("en-US", {
+      timeZone: APP_TIMEZONE,
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hour12: false,
+    });
+    return (
+      `${items.length} articles` +
+      (newCount > 0 ? ` · ${newCount} new` : "") +
+      ` · as of ${asOf}`
+    );
+  };
+
+  const handleItemRead = (id: string) => {
+    void newsService.markRead([id]);
+    countEl.textContent = formatCount(currentFiltered);
+  };
+
+  const virtualList = new VirtualNewsList<UnifiedNewsItem>({
+    scrollContainer: content,
+    getItemKey: (item) => item.id,
+    renderItem: (item) => renderNewsCard(item, { onMarkRead: handleItemRead }),
+  });
+  content.appendChild(virtualList.getElement());
 
   const closeModal = () => {
     if (unsubNews) unsubNews();
     modal.style.transform = "scale(0.96)";
     modal.style.opacity = "0";
-    setTimeout(() => overlay.remove(), 250);
+    setTimeout(() => {
+      virtualList.destroy();
+      overlay.remove();
+    }, 250);
   };
 
   closeBtn.addEventListener("click", closeModal);
@@ -176,67 +225,35 @@ export function openNewsPanel(symbol?: string | null): void {
     return sortNewsItemsNewestFirst(filtered);
   };
 
-  const renderList = () => {
-    content.innerHTML = "";
+  const renderList = (renderOpts?: { preserveScroll?: boolean }) => {
     const filtered = getFiltered();
+    currentFiltered = filtered;
     if (filtered.length === 0) {
-      content.appendChild(
-        ui_createElement("div", {
-          text:
-            allItems.length === 0
-              ? "Loading..."
-              : selectedSymbol
-                ? `No tagged articles for ${selectedSymbol}.`
-                : "No articles for this filter.",
-          styleString:
-            "font-size: 13px; color: var(--ios-text-secondary); text-align: center; padding: 24px;",
-        }),
-      );
+      countEl.style.display = "none";
+      placeholderEl.style.display = "";
+      placeholderEl.textContent =
+        allItems.length === 0
+          ? "Loading..."
+          : selectedSymbol
+            ? `No tagged articles for ${selectedSymbol}.`
+            : "No articles for this filter.";
+      virtualList.setItems([]);
       return;
     }
 
-    const newCount = filtered.filter((i) => i.isNew).length;
-    const countEl = ui_createElement("div", {
-      text:
-        `${filtered.length} articles` +
-        (newCount > 0 ? ` \u00b7 ${newCount} new` : "") +
-        ` \u00b7 as of ${new Date().toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false })}`,
-      styleString: "font-size: 11px; color: var(--ios-text-secondary);",
-    });
-    countEl.setAttribute("data-news-count", "");
-    content.appendChild(countEl);
-
-    const handleItemRead = (id: string) => {
-      void newsService.markRead([id]);
-      // Update the count display inline
-      const newCount = filtered.filter((i) => i.isNew).length;
-      const countEl = content.querySelector("[data-news-count]");
-      if (countEl) {
-        countEl.textContent =
-          `${filtered.length} articles` +
-          (newCount > 0 ? ` \u00b7 ${newCount} new` : "") +
-          ` \u00b7 as of ${new Date().toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false })}`;
-      }
-    };
-    for (const item of filtered) {
-      content.appendChild(renderNewsCard(item, { onMarkRead: handleItemRead }));
-    }
+    placeholderEl.style.display = "none";
+    countEl.style.display = "";
+    countEl.textContent = formatCount(filtered);
+    virtualList.setItems(filtered, renderOpts);
   };
 
   // ── Subscribe to newsService (after renderList is defined) ────────────────
   unsubNews = newsService.subscribe((newItems) => {
     allItems = sortNewsItemsNewestFirst(newItems);
-    renderList();
+    renderList({ preserveScroll: true });
   });
 
-  // If subscribe didn't fire synchronously (no cached items), show placeholder
   if (allItems.length === 0) {
-    content.appendChild(
-      ui_createElement("div", {
-        text: "Waiting for news data...",
-        styleString:
-          "font-size: 13px; color: var(--ios-text-secondary); text-align: center; padding: 24px;",
-      }),
-    );
+    placeholderEl.textContent = "Waiting for news data...";
   }
 }

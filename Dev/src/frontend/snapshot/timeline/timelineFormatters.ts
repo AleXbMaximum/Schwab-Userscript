@@ -1,4 +1,5 @@
 import {
+  formatCompactDollar,
   formatPct,
   formatSignedCurrencyLocale,
 } from "shared/utils/format/formatters";
@@ -32,10 +33,8 @@ export function formatMetricValue(
       return signedNumber(value, forAxis ? 1 : 2);
     default:
       if (isShareMasked()) return SHARE_MASKED_TEXT;
-      return signedCurrency(
-        value,
-        forAxis ? 0 : Math.abs(value) >= 1000 ? 0 : 2,
-      );
+      if (forAxis) return formatCompactDollar(value, { lowerSuffix: true });
+      return signedCurrency(value, Math.abs(value) >= 1000 ? 0 : 2);
   }
 }
 

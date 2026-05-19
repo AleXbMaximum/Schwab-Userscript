@@ -71,6 +71,8 @@ export interface CompactDollarOptions {
   dollar?: boolean;
   /** Decimal places for M/B tiers. Default: 1 */
   decimals?: number;
+  /** Use lowercase tier suffixes (k/m/b/t) instead of uppercase. Default: false */
+  lowerSuffix?: boolean;
 }
 
 /**
@@ -87,6 +89,7 @@ export function formatCompactDollar(
     nullText = "--",
     dollar = true,
     decimals = 1,
+    lowerSuffix = false,
   } = options;
 
   if (value == null || !Number.isFinite(value)) return nullText;
@@ -95,11 +98,14 @@ export function formatCompactDollar(
   const minus = unicodeMinus ? "\u2212" : "-";
   const prefix = value < 0 ? minus : sign && value > 0 ? "+" : "";
   const d = dollar ? "$" : "";
+  const [k, m, b, t] = lowerSuffix
+    ? ["k", "m", "b", "t"]
+    : ["K", "M", "B", "T"];
 
-  if (abs >= 1e12) return `${prefix}${d}${(abs / 1e12).toFixed(decimals)}T`;
-  if (abs >= 1e9) return `${prefix}${d}${(abs / 1e9).toFixed(decimals)}B`;
-  if (abs >= 1e6) return `${prefix}${d}${(abs / 1e6).toFixed(decimals)}M`;
-  if (abs >= 1e3) return `${prefix}${d}${(abs / 1e3).toFixed(decimals)}K`;
+  if (abs >= 1e12) return `${prefix}${d}${(abs / 1e12).toFixed(decimals)}${t}`;
+  if (abs >= 1e9) return `${prefix}${d}${(abs / 1e9).toFixed(decimals)}${b}`;
+  if (abs >= 1e6) return `${prefix}${d}${(abs / 1e6).toFixed(decimals)}${m}`;
+  if (abs >= 1e3) return `${prefix}${d}${(abs / 1e3).toFixed(decimals)}${k}`;
   return `${prefix}${d}${abs.toFixed(0)}`;
 }
 

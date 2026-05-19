@@ -15,6 +15,7 @@ import type {
 import type { TaggedNewsItem } from "../../backend/services/news/NewsTagging";
 import { formatTimeAgo } from "shared/utils/time";
 import { renderNewsCard } from "./components/newsCard";
+import { VirtualNewsList } from "./components/virtualNewsList";
 import { createNewsSettingsPanel } from "./settings/settingsPanel";
 import { buildNewsToolbar } from "./toolbar/NewsToolbar";
 import { buildAIWorkspace } from "./ai/AIWorkspace";
@@ -179,7 +180,7 @@ export function news_renderPage(
     setAllItems: (items) => {
       allItems = items;
     },
-    renderList: () => renderList(),
+    renderList: () => renderList({ preserveScroll: true }),
   });
   aiCol.appendChild(aiWorkspace.aiShell);
 
@@ -293,56 +294,73 @@ export function news_renderPage(
   });
   newsShell.appendChild(content);
 
-  const renderList = () => {
-    content.innerHTML = "";
+  const placeholderEl = ui_createElement("div", {
+    text: "Waiting for news data...",
+    styleString:
+      "font-size: 13px; color: var(--ios-text-secondary); text-align: center; padding: 40px; flex-shrink: 0;",
+  });
+  content.appendChild(placeholderEl);
+
+  const handleItemRead = (id: string) => {
+    void newsService.markRead([id]);
+    updateStatus();
+  };
+
+  const buildRow = (
+    item: UnifiedNewsItem & { tags?: string[] },
+  ): HTMLElement => {
+    const row = ui_createElement("div", {
+      styleString: "display: flex; align-items: flex-start; gap: 8px;",
+    });
+
+    const selectBox = ui_createElement("input", {
+      props: { type: "checkbox" },
+      styleString:
+        "width: 14px; height: 14px; margin-top: 9px; cursor: pointer; flex-shrink: 0;",
+    }) as HTMLInputElement;
+    selectBox.checked = selectedIds.has(item.id);
+    selectBox.addEventListener("click", (e) => e.stopPropagation());
+    selectBox.addEventListener("change", () => {
+      if (selectBox.checked) selectedIds.add(item.id);
+      else selectedIds.delete(item.id);
+      syncAIScope(getFiltered());
+      updateStatus();
+    });
+
+    const card = renderNewsCard(item, { onMarkRead: handleItemRead });
+    card.style.flex = "1";
+
+    row.appendChild(selectBox);
+    row.appendChild(card);
+    return row;
+  };
+
+  const virtualList = new VirtualNewsList<
+    UnifiedNewsItem & { tags?: string[] }
+  >({
+    scrollContainer: content,
+    getItemKey: (item) => item.id,
+    renderItem: (item) => buildRow(item),
+  });
+  content.appendChild(virtualList.getElement());
+  cleanups.push(() => virtualList.destroy());
+
+  const renderList = (renderOpts?: { preserveScroll?: boolean }) => {
     const filtered = getFiltered();
     syncAIScope(filtered);
 
     if (filtered.length === 0) {
-      content.appendChild(
-        ui_createElement("div", {
-          text:
-            allItems.length === 0
-              ? "Waiting for news data..."
-              : "No articles match your filter.",
-          styleString:
-            "font-size: 13px; color: var(--ios-text-secondary); text-align: center; padding: 40px;",
-        }),
-      );
+      placeholderEl.style.display = "";
+      placeholderEl.textContent =
+        allItems.length === 0
+          ? "Waiting for news data..."
+          : "No articles match your filter.";
+      virtualList.setItems([]);
       return;
     }
 
-    const handleItemRead = (id: string) => {
-      void newsService.markRead([id]);
-      updateStatus();
-    };
-
-    for (const item of filtered) {
-      const row = ui_createElement("div", {
-        styleString: "display: flex; align-items: flex-start; gap: 8px;",
-      });
-
-      const selectBox = ui_createElement("input", {
-        props: { type: "checkbox" },
-        styleString:
-          "width: 14px; height: 14px; margin-top: 9px; cursor: pointer; flex-shrink: 0;",
-      }) as HTMLInputElement;
-      selectBox.checked = selectedIds.has(item.id);
-      selectBox.addEventListener("click", (e) => e.stopPropagation());
-      selectBox.addEventListener("change", () => {
-        if (selectBox.checked) selectedIds.add(item.id);
-        else selectedIds.delete(item.id);
-        syncAIScope(getFiltered());
-        updateStatus();
-      });
-
-      const card = renderNewsCard(item, { onMarkRead: handleItemRead });
-      card.style.flex = "1";
-
-      row.appendChild(selectBox);
-      row.appendChild(card);
-      content.appendChild(row);
-    }
+    placeholderEl.style.display = "none";
+    virtualList.setItems(filtered, renderOpts);
   };
 
   const markSelectedAsRead = () => {
@@ -355,7 +373,7 @@ export function news_renderPage(
     selectedIds.clear();
     void newsService.markRead(ids);
     updateStatus();
-    renderList();
+    renderList({ preserveScroll: true });
   };
 
   markSelectedReadBtn.addEventListener("click", () => {
@@ -380,7 +398,7 @@ export function news_renderPage(
 
     syncSymbolFilterOptions();
     updateStatus();
-    renderList();
+    renderList({ preserveScroll: true });
   });
   cleanups.push(unsub);
 
