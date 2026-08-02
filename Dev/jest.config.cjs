@@ -11,4 +11,6 @@ module.exports = {
   transform: {
     '^.+\\.ts$': ['ts-jest', { tsconfig: '<rootDir>/tsconfig.jest.json' }],
   },
+  // Four workers instead of one per core, so a test run leaves the machine usable.
+  maxWorkers: 4,
 };
