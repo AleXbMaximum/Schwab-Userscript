@@ -291,7 +291,6 @@ Run all npm commands from `Dev/`.
 ├── README.md
 ├── USERGUIDE.md
 ├── AGENTS.md
-├── CLAUDE.md
 ├── .docs/
 │   ├── devPlan/
 │   ├── data corr/
