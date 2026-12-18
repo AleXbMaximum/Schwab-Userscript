@@ -15,6 +15,13 @@ Dev/
 └── package.json       Userscript tooling root
 ```
 
+## Execution approval
+
+- Default to reading source and reviewing diffs. Edits, handoffs, commits, pushes, PRs and tags do not authorize runs. Report what remains unverified.
+- Before any check, test, install, generation, build, debug session, launch or packaging, ask for approval with the reason, smallest useful scope and host. A direct request covers that scope only. Do not repeat after each edit, retry, expand to a full suite or start a watcher without approval.
+- Prefer local tools. Run shared checks once. For approved platform work, use the Mac for Apple targets and the Windows PC for Windows (`ssh mac` or `ssh win` from the other host). Match revisions and pending changes first. Report unavailable or mismatched hosts.
+- GitHub Actions and other cloud runs need separate explicit approval for the run and target. Never fall back to the cloud automatically. Commands below are references. Keep release requirements intact and flag any missing evidence before release.
+
 ## Commands
 
 ```bash
@@ -33,7 +40,7 @@ cd Dev && npm run build
 
 ## Validation
 
-- After code changes, run `cd Dev && npm run lint && npm run typecheck && npm run build`.
+- From `Dev/`, choose the approved lint or type check. Build the userscript only when explicitly requested.
 ## Shared Agent Skills
 
 - The shared skill catalog is `/Users/xuanbomiao/Code/0_devControl/agent-skills` on macOS and `D:\Code\0_devControl\agent-skills` on Windows; do not infer its location relative to this project. Its `CATALOG.md` lists the canonical skill names and the install, discovery and invocation rules.

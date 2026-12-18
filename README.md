@@ -147,6 +147,8 @@ flowchart LR
 
 ### Build And Install
 
+Build when you need a new userscript. For routine edits, review the diff first. Agents follow the [execution approval rules](AGENTS.md#execution-approval) and run only the requested steps.
+
 ```bash
 cd Dev
 npm install
