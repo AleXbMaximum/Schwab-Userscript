@@ -147,7 +147,7 @@ flowchart LR
 
 ### Build And Install
 
-Build when you need a new userscript. For routine edits, review the diff first. Agents follow the [execution approval rules](AGENTS.md#execution-approval) and run only the requested steps.
+Build when you need a new userscript. For routine edits, review the diff first. Run focused checks as needed under the [local development rules](docs/local-development.md).
 
 ```bash
 cd Dev
